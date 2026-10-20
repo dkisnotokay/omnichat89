@@ -1,6 +1,6 @@
 {
   "name": "omnichat",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Lightweight stream chat overlay for Twitch, Kick and more",
   "type": "module",
   "scripts": {

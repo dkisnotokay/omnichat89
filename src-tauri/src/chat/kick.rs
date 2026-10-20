@@ -21,9 +21,15 @@ use tokio_tungstenite::tungstenite::Message;
 use super::message::{Badge, ChatMessage, EmoteRef, Platform};
 use tauri::Manager;
 
-/// URL Pusher WebSocket сервера для Kick.
-const KICK_PUSHER_URL: &str =
-    "wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0-rc2&flash=false";
+/// Запасной Pusher app key Kick — если `/v1/realtime/...` недоступен.
+/// Kick меняет ключ без предупреждения (старый `32cbd69e…` умер в октябре 2026),
+/// поэтому основной путь — `resolve_pusher_url`, а это только страховка.
+const KICK_PUSHER_FALLBACK_KEY: &str = "34bf7a0ff419a2a775b9";
+const KICK_PUSHER_FALLBACK_CLUSTER: &str = "us2";
+
+/// Эндпоинт, через который фронтенд kick.com узнаёт, куда подключаться за чатом.
+/// Помимо Pusher Kick умеет отдавать Centrifugo — просим только Pusher.
+const KICK_REALTIME_API: &str = "https://web.kick.com/api/v1/realtime";
 
 /// User-Agent для HTTP запросов к Kick API (обход Cloudflare).
 pub const BROWSER_USER_AGENT: &str =
@@ -71,6 +77,26 @@ struct KickChannelResponse {
 #[derive(Debug, Deserialize)]
 struct KickChatroom {
     id: u64,
+}
+
+/// Ответ POST /v1/realtime/...: `{"data":{"connections":[...]}}`
+#[derive(Debug, Deserialize)]
+struct KickRealtimeResponse {
+    data: KickRealtimeData,
+}
+
+#[derive(Debug, Deserialize)]
+struct KickRealtimeData {
+    #[serde(default)]
+    connections: Vec<KickRealtimeConnection>,
+}
+
+/// Один вариант подключения. Для Pusher в `credentials` лежат `app_key` и `cluster`.
+#[derive(Debug, Deserialize)]
+struct KickRealtimeConnection {
+    provider: String,
+    #[serde(default)]
+    credentials: serde_json::Value,
 }
 
 // ──────────────────────────────────────────────────────────
@@ -414,6 +440,103 @@ async fn try_kick_html(
     Err("chatroom_id не найден в HTML".to_string())
 }
 
+/// Собирает URL Pusher WebSocket из app key и кластера.
+fn pusher_ws_url(app_key: &str, cluster: &str) -> String {
+    format!(
+        "wss://ws-{}.pusher.com/app/{}?protocol=7&client=js&version=8.4.0-rc2&flash=false",
+        cluster, app_key
+    )
+}
+
+/// Достаёт (app_key, cluster) из ответа realtime API.
+/// Значения подставляются в URL, поэтому пропускаем только [a-z0-9-].
+fn parse_pusher_credentials(body: &str) -> Option<(String, String)> {
+    let resp: KickRealtimeResponse = serde_json::from_str(body).ok()?;
+    let conn = resp.data.connections.into_iter().find(|c| c.provider == "pusher")?;
+    let key = conn.credentials.get("app_key")?.as_str()?;
+    let cluster = conn.credentials.get("cluster")?.as_str()?;
+    let safe = |s: &str, max: usize| {
+        !s.is_empty()
+            && s.len() <= max
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    if !safe(key, 64) || !safe(cluster, 32) {
+        return None;
+    }
+    Some((key.to_string(), cluster.to_string()))
+}
+
+/// Узнаёт у Kick актуальный Pusher app key и кластер.
+///
+/// Kick ротирует ключ, а со старым Pusher отвечает ошибкой 4001
+/// («App key not in this cluster») — чат просто не подключается.
+/// При любой ошибке возвращает URL с запасным ключом.
+///
+/// # Аргументы
+/// * `channel_id` — ID канала вещателя; без него спрашиваем общий эндпоинт
+pub async fn resolve_pusher_url(channel_id: Option<u64>) -> String {
+    let fallback = pusher_ws_url(KICK_PUSHER_FALLBACK_KEY, KICK_PUSHER_FALLBACK_CLUSTER);
+
+    let url = match channel_id {
+        Some(cid) => format!("{}/channels/{}/chat/connection", KICK_REALTIME_API, cid),
+        None => format!("{}/connection", KICK_REALTIME_API),
+    };
+    let body = serde_json::json!({
+        "client": { "id": uuid::Uuid::new_v4().to_string(), "type": "web" },
+        "capabilities": { "accepted_providers": [{ "provider": "pusher" }] }
+    });
+
+    let client = match reqwest::Client::builder()
+        .user_agent(BROWSER_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(10))
+        .use_rustls_tls()
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("Kick realtime: ошибка создания HTTP клиента: {}", e);
+            return fallback;
+        }
+    };
+
+    let response = match client
+        .post(&url)
+        .header("Accept", "application/json")
+        .header("Origin", "https://kick.com")
+        .header("Referer", "https://kick.com/")
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("Kick realtime: запрос не удался: {} — запасной ключ", e);
+            return fallback;
+        }
+    };
+
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        warn!("Kick realtime: HTTP {} — запасной ключ", status);
+        return fallback;
+    }
+
+    match parse_pusher_credentials(&text) {
+        Some((key, cluster)) => {
+            info!("Kick realtime: Pusher key={} cluster={}", key, cluster);
+            pusher_ws_url(&key, &cluster)
+        }
+        None => {
+            warn!(
+                "Kick realtime: в ответе нет Pusher — запасной ключ. Ответ: {}",
+                text.chars().take(300).collect::<String>()
+            );
+            fallback
+        }
+    }
+}
+
 /// Подключается к чату Kick через Pusher WebSocket и слушает сообщения.
 ///
 /// Отправляет каждое сообщение чата во frontend через Tauri event `chat-message`.
@@ -440,8 +563,9 @@ pub async fn connect_and_listen(
         channel_lower, chatroom_id
     );
 
-    // Подключаемся к Pusher WebSocket
-    let ws_stream = match connect_async(KICK_PUSHER_URL).await {
+    // Подключаемся к Pusher WebSocket (ключ спрашиваем у Kick — он его меняет)
+    let pusher_url = resolve_pusher_url(channel_id).await;
+    let ws_stream = match connect_async(pusher_url.as_str()).await {
         Ok((stream, _)) => {
             info!("WebSocket подключен к Kick Pusher");
             stream
@@ -471,6 +595,16 @@ pub async fn connect_and_listen(
                             if pusher_msg.event == "pusher:connection_established" {
                                 info!("Kick Pusher: connection_established");
                                 break true;
+                            }
+                            // Например 4001 «App key not in this cluster» — без этого
+                            // пользователь через 10 с увидел бы безликий «таймаут»
+                            if pusher_msg.event == "pusher:error" {
+                                error!("Kick Pusher ошибка: {}", text);
+                                let reason = pusher_msg.data.get("message")
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("неизвестная ошибка");
+                                let _ = app_handle.emit("kick-chat-error", format!("Kick Pusher: {}", reason));
+                                return;
                             }
                         }
                     }
@@ -1163,6 +1297,23 @@ mod tests {
     const KICKS_GIFT_JSON: &str = r##"{"gift_transaction_id":"5e464b2d-50bf-40c0-9368-480905588816","message":"","sender":{"id":126107007,"username":"ramij700","username_color":"#FFFFFF","profile_picture":"https://kick.com/img/default-profile-pictures/default-avatar-2.webp"},"gift":{"gift_id":"hell_yeah","name":"Hell Yeah","amount":1,"type":"BASIC","tier":"BASIC","character_limit":0,"pinned_time":0},"created_at":"2026-09-06T12:55:59.907762783Z"}"##;
 
     #[test]
+    fn parses_pusher_credentials() {
+        let pusher = r#"{"data":{"connections":[{"credentials":{"app_key":"34bf7a0ff419a2a775b9","cluster":"us2"},"provider":"pusher"}],"mode":"websocket"},"message":"success"}"#;
+        assert_eq!(
+            parse_pusher_credentials(pusher),
+            Some(("34bf7a0ff419a2a775b9".to_string(), "us2".to_string()))
+        );
+
+        // Kick может вернуть только Centrifugo — тогда нужен запасной ключ
+        let centrifugo = r#"{"data":{"connections":[{"credentials":{"url":"wss://realtime.us-east-1.platform.kick.com/connection/websocket"},"provider":"centrifugo"}]}}"#;
+        assert_eq!(parse_pusher_credentials(centrifugo), None);
+
+        // Значения уходят в URL — посторонние символы не пропускаем
+        let evil = r#"{"data":{"connections":[{"credentials":{"app_key":"abc/../x?y","cluster":"us2"},"provider":"pusher"}]}}"#;
+        assert_eq!(parse_pusher_credentials(evil), None);
+    }
+
+    #[test]
     fn parses_kicks_gift() {
         let msg = parse_kicks_gift(KICKS_GIFT_JSON, "nodwingaming", "ru").expect("подарок распарсен");
         assert_eq!(msg.display_name, "ramij700");
@@ -1246,7 +1397,7 @@ mod tests {
         let channel_id = v["id"].as_u64().expect("channel id");
         println!("chatroom_id={} channel_id={}", chatroom_id, channel_id);
 
-        let (ws, _) = tokio_tungstenite::connect_async(KICK_PUSHER_URL)
+        let (ws, _) = tokio_tungstenite::connect_async(resolve_pusher_url(Some(channel_id)).await)
             .await
             .expect("Pusher connect");
         let (mut write, mut read) = ws.split();
@@ -1339,9 +1490,10 @@ mod tests {
             }
             Err(e) => panic!("fetch_chatroom_id сломан: {}", e),
         };
-        let _ = channel_id;
+        let pusher_url = resolve_pusher_url(channel_id).await;
+        println!("pusher url: {}", pusher_url);
 
-        let (ws, _) = tokio_tungstenite::connect_async(KICK_PUSHER_URL)
+        let (ws, _) = tokio_tungstenite::connect_async(pusher_url)
             .await
             .expect("Pusher connect");
         let (mut write, mut read) = ws.split();
