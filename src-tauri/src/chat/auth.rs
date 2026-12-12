@@ -31,20 +31,22 @@ pub struct TwitchUserInfo {
     pub user_id: String,
 }
 
-/// Payload для события twitch-auth-success (только user info, без токена).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthSuccessPayload {
-    pub login: String,
-    pub display_name: String,
-    pub user_id: String,
+/// Результаты проверки входа. На клиент уходят только категории.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationError {
+    Unauthorized,
+    Unavailable,
+    Cancelled,
 }
 
 /// Состояние авторизации Twitch (хранится в Tauri State).
 pub struct TwitchAuth {
     pub access_token: Arc<Mutex<Option<String>>>,
     pub user_info: Arc<Mutex<Option<TwitchUserInfo>>>,
-    /// CSRF state для OAuth flow.
-    pub oauth_state: Arc<Mutex<Option<String>>>,
+    /// Вход и выход меняют номер попытки. Сетевой ответ от старой попытки
+    /// не должен восстанавливать пользователя или удалять новый вход.
+    pub revision: Mutex<u64>,
     /// Путь к файлу токена (инициализируется в setup).
     pub token_path: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
@@ -54,9 +56,34 @@ impl Default for TwitchAuth {
         Self {
             access_token: Arc::new(Mutex::new(None)),
             user_info: Arc::new(Mutex::new(None)),
-            oauth_state: Arc::new(Mutex::new(None)),
+            revision: Mutex::new(0),
             token_path: Arc::new(Mutex::new(None)),
         }
+    }
+}
+
+impl TwitchAuth {
+    /// Сериализуем только запись результата и смену входа. На время HTTP
+    /// запроса блокировки нет, поэтому выход не ждёт ответа Twitch.
+    pub async fn current_attempt(
+        &self,
+        revision: u64,
+    ) -> Result<tokio::sync::MutexGuard<'_, u64>, ValidationError> {
+        let current = self.revision.lock().await;
+        if *current == revision {
+            Ok(current)
+        } else {
+            Err(ValidationError::Cancelled)
+        }
+    }
+
+    pub async fn clear_login(&self) -> Option<String> {
+        let token = self.access_token.lock().await.take();
+        *self.user_info.lock().await = None;
+        if let Some(path) = self.token_path.lock().await.as_ref() {
+            delete_token_file(path);
+        }
+        token
     }
 }
 
@@ -96,18 +123,23 @@ pub fn save_token_to_file(path: &std::path::Path, token: &str) -> Result<(), Str
 
 /// Загрузить токен: сначала из keyring, затем fallback на файл (миграция).
 /// При загрузке из файла автоматически мигрирует в keyring.
-pub fn load_token_from_file(path: &std::path::Path) -> Option<String> {
+pub fn load_token_from_file(path: &std::path::Path) -> Result<Option<String>, ValidationError> {
     // 1. Пробуем keyring
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
-        if let Ok(token) = entry.get_password() {
-            if !token.is_empty() {
-                return Some(token);
-            }
-        }
-    }
+    let unavailable = match keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+        .and_then(|entry| entry.get_password())
+    {
+        Ok(token) if !token.is_empty() => return Ok(Some(token)),
+        Ok(_) | Err(keyring::Error::NoEntry) => false,
+        Err(_) => true,
+    };
 
     // 2. Fallback: читаем из файла (старая версия или keyring недоступен)
-    let token = std::fs::read_to_string(path).ok().filter(|s| !s.is_empty())?;
+    let token = match std::fs::read_to_string(path) {
+        Ok(token) if !token.is_empty() => token,
+        Ok(_) if !unavailable => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !unavailable => return Ok(None),
+        _ => return Err(ValidationError::Unavailable),
+    };
 
     // 3. Мигрируем в keyring и удаляем файл
     if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER) {
@@ -117,7 +149,7 @@ pub fn load_token_from_file(path: &std::path::Path) -> Option<String> {
         }
     }
 
-    Some(token)
+    Ok(Some(token))
 }
 
 /// Удалить токен из keyring и файла.
@@ -302,30 +334,51 @@ fn extract_query_param(request: &str, param: &str) -> Option<String> {
     None
 }
 
-/// Валидирует токен через Twitch API и возвращает информацию о пользователе.
-pub async fn validate_token(token: &str) -> Result<TwitchUserInfo, String> {
-    #[derive(Deserialize)]
-    struct ValidateResponse {
-        login: String,
-        user_id: String,
-    }
+#[derive(Debug, Deserialize)]
+struct ValidateResponse {
+    login: String,
+    user_id: String,
+}
 
+fn parse_validation(
+    status: reqwest::StatusCode,
+    body: &[u8],
+) -> Result<ValidateResponse, ValidationError> {
+    // Удалять вход можно только по явному отказу /validate. Ответы прокси,
+    // ограничения частоты запросов и неисправности сервиса считаем временными.
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        if let Ok(error) = serde_json::from_slice::<serde_json::Value>(body) {
+            if error["status"] == 401 && error["message"].is_string() {
+                return Err(ValidationError::Unauthorized);
+            }
+        }
+    }
+    if !status.is_success() {
+        return Err(ValidationError::Unavailable);
+    }
+    let data: ValidateResponse =
+        serde_json::from_slice(body).map_err(|_| ValidationError::Unavailable)?;
+    if data.login.trim().is_empty() || data.user_id.trim().is_empty() {
+        return Err(ValidationError::Unavailable);
+    }
+    Ok(data)
+}
+
+/// Валидирует токен через Twitch API и возвращает информацию о пользователе.
+pub async fn validate_token(token: &str) -> Result<TwitchUserInfo, ValidationError> {
     let client = super::twitch_http_client();
     let resp = client
         .get("https://id.twitch.tv/oauth2/validate")
         .header("Authorization", format!("OAuth {}", token))
         .send()
         .await
-        .map_err(|e| format!("Ошибка валидации токена: {}", e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("Токен невалиден (статус {})", resp.status()));
-    }
-
-    let data: ValidateResponse = resp
-        .json()
+        .map_err(|_| ValidationError::Unavailable)?;
+    let status = resp.status();
+    let body = resp
+        .bytes()
         .await
-        .map_err(|e| format!("Ошибка парсинга ответа: {}", e))?;
+        .map_err(|_| ValidationError::Unavailable)?;
+    let data = parse_validation(status, &body)?;
 
     // Получаем display_name через Users API
     let display_name = get_display_name(&client, token, &data.login)
@@ -393,4 +446,62 @@ pub async fn revoke_token(token: &str) -> Result<(), String> {
 /// URL decode через urlencoding crate.
 fn urldecoded(s: &str) -> String {
     urlencoding::decode(s).unwrap_or_else(|_| std::borrow::Cow::Borrowed(s)).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn validation_accepts_profile_and_only_explicit_twitch_rejection() {
+        let user =
+            parse_validation(StatusCode::OK, br#"{"login":"tester","user_id":"1"}"#).unwrap();
+        assert_eq!(user.login, "tester");
+        let denied = br#"{"status":401,"message":"invalid access token"}"#;
+        assert_eq!(
+            parse_validation(StatusCode::UNAUTHORIZED, denied).unwrap_err(),
+            ValidationError::Unauthorized,
+        );
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::FORBIDDEN,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::OK,
+        ] {
+            assert_eq!(
+                parse_validation(status, denied).unwrap_err(),
+                ValidationError::Unavailable,
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_validation_response_keeps_login() {
+        for body in [
+            "<html>proxy</html>",
+            "{}",
+            r#"{"login":"","user_id":"1"}"#,
+            r#"{"status":401}"#,
+        ] {
+            for status in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
+                assert_eq!(
+                    parse_validation(status, body.as_bytes()).unwrap_err(),
+                    ValidationError::Unavailable,
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_check_cannot_change_login_after_logout() {
+        let auth = TwitchAuth::default();
+        let attempt = *auth.revision.lock().await;
+        assert!(auth.current_attempt(attempt).await.is_ok());
+        *auth.revision.lock().await += 1;
+        assert_eq!(
+            auth.current_attempt(attempt).await.unwrap_err(),
+            ValidationError::Cancelled,
+        );
+    }
 }

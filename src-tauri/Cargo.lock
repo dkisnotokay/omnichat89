@@ -3204,7 +3204,7 @@ dependencies = [
 
 [[package]]
 name = "omnichat"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "axum",
  "edge-tts-rust",

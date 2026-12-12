@@ -60,8 +60,8 @@
   /** Имя канала из поля ввода (Kick) */
   let kickInput = $state("");
 
-  /** Флаг: автоподключение Twitch уже было выполнено */
-  let autoConnected = $state(false);
+  /** Только до выбора канала позднее подтверждение входа может запустить подключение. */
+  let twitchMode = $state<"auto" | "guest" | "account">("auto");
   let chatReady = $state(false);
 
   /** Флаг: идёт процесс выхода (отключение + очистка) */
@@ -147,14 +147,17 @@
           const { slug } = parseChannelInput($settings.lastKickChannel, "kick.com", "Kick");
           if (slug) connectKick(slug);
         }
-        // Twitch подключаем после проверки авторизации.
+        // Если проверка затянулась, читаем сохранённый канал гостем.
         twitchInput = $settings.lastTwitchChannel;
         twitchPendingAuth = true;
         await initAuth();
         twitchPendingAuth = false;
-        if (!$auth.userInfo && $settings.lastTwitchChannel) {
+        if ((!$authReady || !$auth.userInfo) && $settings.lastTwitchChannel) {
           const { slug } = parseChannelInput($settings.lastTwitchChannel, "twitch.tv", "Twitch");
-          if (slug) connectTwitch(slug);
+          if (slug) {
+            twitchMode = "guest";
+            connectTwitch(slug);
+          }
         }
       });
     }
@@ -183,11 +186,11 @@
       !isSettingsView &&
       $authReady &&
       $auth.userInfo &&
-      !autoConnected &&
+      twitchMode === "auto" &&
       !loggingOut &&
       $twitchStatus === "disconnected"
     ) {
-      autoConnected = true;
+      twitchMode = "account";
       twitchPendingAuth = false;
       const login = $auth.userInfo.login;
       twitchInput = `https://twitch.tv/${login}`;
@@ -273,9 +276,8 @@
           clearAllMessages();
         }
         twitchInput = "";
-        // Отмена новой попытки не должна отзывать авторизацию Twitch.
-        if (wasConnected && $auth.userInfo) {
-          autoConnected = false;
+        // Выход из гостевого чата не отзывает подтверждённый позднее вход.
+        if (wasConnected && twitchMode === "account" && $auth.userInfo) {
           await logoutTwitch();
         }
       } finally {
@@ -288,6 +290,7 @@
         return;
       }
       if (slug) {
+        twitchMode = $authReady && $auth.userInfo ? "account" : "guest";
         const displayUrl = `https://twitch.tv/${slug}`;
         twitchInput = displayUrl;
         settings.update(s => ({ ...s, lastTwitchChannel: displayUrl }));
@@ -302,10 +305,7 @@
 
   /** Войти через Twitch */
   async function handleLogin() {
-    if ($twitchStatus === "connected") {
-      await disconnectTwitch();
-      twitchInput = "";
-    }
+    if ($twitchStatus === "disconnected") twitchMode = "auto";
     await loginTwitch();
   }
 
@@ -318,7 +318,7 @@
       if ($kickStatus === "disconnected") {
         clearAllMessages();
       }
-      autoConnected = false;
+      twitchMode = "auto";
       twitchInput = "";
       await logoutTwitch();
     } finally {
@@ -443,6 +443,9 @@
         <button class="connect-btn connected" title={t.cancelConnection} aria-label={t.cancelConnection}
           onclick={handleTwitchConnect}>✕</button>
       </div>
+      {#if $auth.error === "unauthorized"}
+        <div class="error-bar" role="status">{t.reloginTwitch}</div>
+      {/if}
 
     <!-- Twitch: ввод канала / подключён -->
     {:else}
@@ -478,10 +481,12 @@
           <button
             class="auth-btn login"
             onclick={$auth.userInfo ? handleLogout : handleLogin}
-            disabled={$twitchStatus === "connected"}
+            disabled={$twitchStatus === "connected" && (!!$auth.userInfo || !$auth.error)}
           >
             {#if $auth.userInfo}
               {$auth.userInfo.display_name}{#if $twitchStatus === "disconnected"} · {t.logout}{/if}
+            {:else if $auth.error === "unauthorized"}
+              {t.reloginTwitch}
             {:else}
               {t.loginTwitch}
             {/if}

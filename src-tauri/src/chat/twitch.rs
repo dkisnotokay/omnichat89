@@ -420,7 +420,7 @@ async fn dispatch_chat_message(app_handle: &tauri::AppHandle, chat_msg: &ChatMes
                 }
             }
         }
-        let _ = overlay.chat_tx.send(msg_for_overlay);
+        overlay.send_chat(msg_for_overlay);
     }
 }
 
@@ -1042,7 +1042,8 @@ mod tests {
             .unwrap();
 
         let mut got_roomstate = false;
-        let mut privmsg_count = 0;
+        let mut received = 0;
+        let mut parsed = 0;
         let deadline = tokio::time::sleep(std::time::Duration::from_secs(20));
         tokio::pin!(deadline);
 
@@ -1052,12 +1053,18 @@ mod tests {
                 msg = read.next() => match msg {
                     Some(Ok(Message::Text(text))) => {
                         for line in text.lines() {
-                            match irc_command(line).0 {
+                            let (command, args) = irc_command(line);
+                            match command {
                                 "PING" => {
                                     let _ = write.send(Message::Text("PONG :tmi.twitch.tv\r\n".into())).await;
                                 }
-                                "ROOMSTATE" => got_roomstate = true,
-                                "PRIVMSG" if parse_privmsg(line, &channel).is_some() => privmsg_count += 1,
+                                "ROOMSTATE" if args.trim_start_matches('#').eq_ignore_ascii_case(&channel) => got_roomstate = true,
+                                "PRIVMSG" => {
+                                    received += 1;
+                                    if parse_privmsg(line, &channel).is_some() {
+                                        parsed += 1;
+                                    }
+                                }
                                 "NOTICE" => println!("Twitch: NOTICE"),
                                 _ => {}
                             }
@@ -1070,13 +1077,14 @@ mod tests {
             }
         }
 
-        println!(
-            "twitch irc: roomstate={} parsed_privmsg={}",
-            got_roomstate, privmsg_count
-        );
+        println!("twitch irc: roomstate={got_roomstate} received_privmsg={received} parsed_privmsg={parsed}");
         assert!(
             got_roomstate,
             "ROOMSTATE не получен — анонимный вход сломан?"
         );
+        if received == 0 {
+            println!("twitch irc: за время проверки сообщений не было, разбор не проверен");
+        }
+        assert_eq!(parsed, received, "Twitch: не все PRIVMSG удалось разобрать");
     }
 }

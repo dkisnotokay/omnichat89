@@ -193,6 +193,10 @@ impl Queue {
     fn set_settings(&mut self, settings: TtsSettings) {
         if self.settings.enabled && !settings.enabled {
             self.stop_all();
+        } else if self.settings.blacklist != settings.blacklist
+            || self.settings.whitelist != settings.whitelist
+        {
+            self.cancel_matching(|s| author_rule(&settings, &s.username) == AuthorRule::Block);
         }
         self.settings = settings;
     }
@@ -320,6 +324,28 @@ pub fn try_enqueue(app: &AppHandle, msg: &ChatMessage) {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum AuthorRule {
+    Allow,
+    Block,
+    Filter,
+}
+
+// Одинаковый приоритет списков для новых сообщений и уже принятых фраз.
+fn author_rule(settings: &TtsSettings, username_lower: &str) -> AuthorRule {
+    let listed = |list: &[String]| {
+        list.iter()
+            .any(|name| name.to_lowercase() == username_lower)
+    };
+    if listed(&settings.whitelist) {
+        AuthorRule::Allow
+    } else if listed(&settings.blacklist) {
+        AuthorRule::Block
+    } else {
+        AuthorRule::Filter
+    }
+}
+
 fn filtered_text(msg: &ChatMessage, s: &TtsSettings) -> Option<String> {
     if !s.enabled {
         return None;
@@ -330,24 +356,12 @@ fn filtered_text(msg: &ChatMessage, s: &TtsSettings) -> Option<String> {
         _ => return None,
     }
 
-    let username_lower = msg.username.to_lowercase();
-
-    // 1. Белый список — bypass всех фильтров
-    let is_whitelisted = s
-        .whitelist
-        .iter()
-        .any(|w| w.to_lowercase() == username_lower);
-
-    if !is_whitelisted {
-        // 2. Чёрный список
-        if s.blacklist
-            .iter()
-            .any(|b| b.to_lowercase() == username_lower)
-        {
-            return None;
-        }
-
-        // 3. Ключевые слова
+    let rule = author_rule(s, &msg.username.to_lowercase());
+    if rule == AuthorRule::Block {
+        return None;
+    }
+    if rule == AuthorRule::Filter {
+        // Ключевые слова
         if s.use_keywords {
             let has_keyword = s
                 .keywords
@@ -358,12 +372,12 @@ fn filtered_text(msg: &ChatMessage, s: &TtsSettings) -> Option<String> {
             }
         }
 
-        // 4. Фильтр ответов (независимый от read_all)
+        // Фильтр ответов (независимый от read_all)
         if !s.read_replies && msg.reply_to.is_some() {
             return None;
         }
 
-        // 5. Фильтр по ролям
+        // Фильтр по ролям
         if !s.read_all {
             let has_badge = |id: &str| msg.badges.iter().any(|b| b.id == id);
 
@@ -376,7 +390,7 @@ fn filtered_text(msg: &ChatMessage, s: &TtsSettings) -> Option<String> {
             }
         }
 
-        // 5. Фильтр слов
+        // Фильтр слов
         let msg_lower = msg.message.to_lowercase();
         if s.word_filter
             .iter()
@@ -392,13 +406,13 @@ fn filtered_text(msg: &ChatMessage, s: &TtsSettings) -> Option<String> {
 
 /// Подготовить текст сообщения для озвучки.
 fn prepare_text(msg: &ChatMessage, settings: &TtsSettings) -> String {
-    let mut text = msg.message.clone();
+    let mut body = msg.message.as_str();
 
     // Удалить ключевые слова из начала текста
     if settings.use_keywords && settings.strip_keywords {
         for kw in &settings.keywords {
-            if text.starts_with(kw.as_str()) {
-                text = text[kw.len()..].trim_start().to_string();
+            if let Some(tail) = body.strip_prefix(kw.as_str()) {
+                body = tail.trim_start();
                 break;
             }
         }
@@ -408,23 +422,29 @@ fn prepare_text(msg: &ChatMessage, settings: &TtsSettings) -> String {
     // служебное описание вида "[Y A Y Yes GIF by ...]", читать его бессмысленно.
     let strip_emotes = !settings.read_emotes;
     let has_gif = msg.emotes.iter().any(|e| e.is_gif);
-    if !msg.emotes.is_empty() && (strip_emotes || has_gif) {
-        let chars: Vec<char> = text.chars().collect();
-        let mut result = String::new();
-        for (ch_idx, ch) in chars.iter().enumerate() {
+    let mut text = if !msg.emotes.is_empty() && (strip_emotes || has_gif) {
+        // Границы эмоутов заданы в символах исходного сообщения, включая
+        // команду и все пробелы между ней и началом текста.
+        let prefix_bytes = msg.message.len() - body.len();
+        let prefix_chars = msg.message[..prefix_bytes].chars().count();
+        let mut result = String::with_capacity(body.len());
+        for (index, ch) in body.chars().enumerate() {
+            let ch_idx = prefix_chars + index;
             let is_stripped = msg
                 .emotes
                 .iter()
                 .filter(|e| strip_emotes || e.is_gif)
                 .any(|e| ch_idx >= e.start && ch_idx <= e.end);
             if !is_stripped {
-                result.push(*ch);
+                result.push(ch);
             } else if !result.ends_with(' ') {
                 result.push(' ');
             }
         }
-        text = result;
-    }
+        result
+    } else {
+        body.to_owned()
+    };
 
     // Удалить ссылки
     if !settings.read_links {
@@ -755,6 +775,103 @@ mod tests {
         q.set_settings(enabled_queue().settings);
         assert!(q.enqueue(&message("three")));
         assert!(!*q.begin().unwrap().speech.cancelled.borrow());
+    }
+
+    #[tokio::test]
+    async fn blacklist_stops_only_that_author_including_prefetch() {
+        let mut q = enabled_queue();
+        q.enqueue(&message("active"));
+        q.enqueue(&message("prefetch"));
+        q.enqueue(&ChatMessage {
+            username: "other".into(),
+            ..message("keep")
+        });
+        q.enqueue(&message("waiting"));
+        let active = q.begin().unwrap().speech;
+        assert!(q.begin_playback(&active));
+        let prefetched = q.pending[0].speech.clone();
+        let waiting = q.pending[2].speech.clone();
+        let work = prefetched.cancellable(std::future::pending());
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+
+        let mut settings = q.settings.clone();
+        settings.blacklist.push("UsEr".into());
+        q.set_settings(settings);
+        assert!(*active.cancelled.borrow());
+        assert!(*waiting.cancelled.borrow());
+        assert!(matches!(
+            futures_util::poll!(&mut work),
+            std::task::Poll::Ready(Err(()))
+        ));
+        assert!(!q.status().is_speaking);
+        assert_eq!(q.status().queue_size, 1);
+        assert!(q.finish(&active, false).is_none());
+        assert_eq!(q.status().skipped, 0);
+        assert!(!q.enqueue(&message("blocked")));
+        let next = q.begin().unwrap().speech;
+        assert_eq!(next.id, "keep");
+        assert!(q.begin_playback(&next));
+        q.set_settings(enabled_queue().settings);
+        assert!(!*next.cancelled.borrow());
+        assert!(!q.enqueue(&message("prefetch")));
+        assert!(q.enqueue(&message("new")));
+        assert_eq!(q.pending.len(), 1);
+    }
+
+    #[test]
+    fn whitelist_wins_until_removed_even_during_synthesis() {
+        let mut q = enabled_queue();
+        q.enqueue(&message("active"));
+        let active = q.begin().unwrap().speech;
+        let mut settings = q.settings.clone();
+        settings.blacklist.push("USER".into());
+        settings.whitelist.push("User".into());
+        q.set_settings(settings.clone());
+        assert!(!*active.cancelled.borrow());
+        assert!(q.enqueue(&message("allowed")));
+        settings.whitelist.clear();
+        q.set_settings(settings);
+        assert!(*active.cancelled.borrow());
+        assert!(!q.begin_playback(&active));
+        assert!(!q.enqueue(&message("blocked")));
+        assert_eq!(q.status().queue_size, 0);
+    }
+
+    fn emote(start: usize, end: usize, is_gif: bool) -> crate::chat::message::EmoteRef {
+        crate::chat::message::EmoteRef {
+            id: "25".into(),
+            code: if is_gif { "[GIF]" } else { "Kappa" }.into(),
+            url: String::new(),
+            start,
+            end,
+            is_gif,
+        }
+    }
+
+    #[test]
+    fn stripping_keyword_keeps_original_emote_positions() {
+        let mut settings = TtsSettings {
+            enabled: true,
+            read_usernames: false,
+            use_keywords: true,
+            keywords: vec!["!tts".into(), "!скажи".into()],
+            ..TtsSettings::default()
+        };
+        let mut msg = message("trigger");
+        msg.message = "!tts Kappa привет".into();
+        msg.emotes = vec![emote(5, 9, false)];
+        assert_eq!(filtered_text(&msg, &settings).as_deref(), Some("привет"));
+        msg.message = "!tts Kappa".into();
+        assert_eq!(filtered_text(&msg, &settings), None);
+
+        msg.message = "!скажи   🐱 Kappa мир [GIF] да".into();
+        msg.emotes = vec![emote(11, 15, false), emote(21, 25, true)];
+        assert_eq!(prepare_text(&msg, &settings), "🐱 мир да");
+        settings.read_emotes = true;
+        assert_eq!(prepare_text(&msg, &settings), "🐱 Kappa мир да");
+        settings.strip_keywords = false;
+        assert_eq!(prepare_text(&msg, &settings), "!скажи 🐱 Kappa мир да");
     }
 
     #[test]

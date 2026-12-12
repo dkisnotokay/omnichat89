@@ -15,7 +15,7 @@ mod fonts;
 pub mod overlay;
 mod tts;
 
-use chat::auth::{AuthSuccessPayload, TwitchAuth};
+use chat::auth::{TwitchAuth, TwitchUserInfo, ValidationError};
 use chat::kick::KickState;
 use chat::twitch::TwitchState;
 use config::ConfigState;
@@ -96,29 +96,8 @@ async fn connect_twitch(
         .as_ref()
         .map(|u| u.login.clone());
 
-    // Если авторизованы — загружаем бейджи для канала
     if let Some(ref tok) = token {
-        let channel_clone = channel.clone();
-        let app_clone = app_handle.clone();
-        let tok_clone = tok.clone();
-        tokio::spawn(async move {
-            match chat::badges::get_user_id(&tok_clone, &channel_clone).await {
-                Ok(broadcaster_id) => {
-                    match chat::badges::fetch_badges(&tok_clone, &broadcaster_id).await {
-                        Ok(badge_map) => {
-                            let _ = app_clone.emit("badge-map-loaded", &badge_map);
-                            log::info!("Badge map отправлен во frontend");
-                            // Сохраняем в overlay state для resolving badge URL в OBS
-                            if let Some(ov) = app_clone.try_state::<overlay::OverlayState>() {
-                                *ov.badge_map.lock().await = badge_map;
-                            }
-                        }
-                        Err(e) => log::error!("Ошибка загрузки бейджей: {}", e),
-                    }
-                }
-                Err(e) => log::error!("Ошибка получения broadcaster ID: {}", e),
-            }
-        });
+        load_twitch_badges(app_handle.clone(), channel.clone(), tok.clone());
     }
 
     // Клонируем Arc для фоновой задачи
@@ -158,6 +137,54 @@ async fn disconnect_twitch(
     Ok(())
 }
 
+fn load_twitch_badges(app: tauri::AppHandle, channel: String, token: String) {
+    tokio::spawn(async move {
+        let Ok(broadcaster_id) = chat::badges::get_user_id(&token, &channel).await else {
+            log::warn!("Не удалось получить ID канала для бейджей Twitch");
+            return;
+        };
+        let Ok(badge_map) = chat::badges::fetch_badges(&token, &broadcaster_id).await else {
+            log::warn!("Не удалось загрузить бейджи Twitch");
+            return;
+        };
+
+        // Запоздалый ответ не должен вернуть бейджи после выхода или смены канала.
+        let auth = app.state::<TwitchAuth>();
+        let _guard = auth.revision.lock().await;
+        let twitch = app.state::<TwitchState>();
+        let current = twitch.current_channel.lock().await;
+        if current.as_ref() != Some(&channel)
+            || auth.access_token.lock().await.as_ref() != Some(&token)
+        {
+            return;
+        }
+        let _ = app.emit("badge-map-loaded", &badge_map);
+        if let Some(ov) = app.try_state::<overlay::OverlayState>() {
+            *ov.badge_map.lock().await = badge_map;
+        }
+    });
+}
+
+/// Позднее подтверждение входа обновляет бейджи, не прерывая гостевой чат.
+async fn apply_twitch_login(
+    app: &tauri::AppHandle,
+    auth: &TwitchAuth,
+    token: String,
+    user: &TwitchUserInfo,
+) {
+    *auth.user_info.lock().await = Some(user.clone());
+    *auth.access_token.lock().await = Some(token.clone());
+    let channel = app
+        .state::<TwitchState>()
+        .current_channel
+        .lock()
+        .await
+        .clone();
+    if let Some(channel) = channel {
+        load_twitch_badges(app.clone(), channel, token);
+    }
+}
+
 /// Запустить OAuth авторизацию Twitch.
 /// Открывает браузер для авторизации. Результат приходит через event `twitch-auth-success`.
 #[tauri::command]
@@ -165,49 +192,38 @@ async fn start_twitch_oauth(
     app_handle: tauri::AppHandle,
     auth_state: tauri::State<'_, TwitchAuth>,
 ) -> Result<(), String> {
-    // Генерируем CSRF state
     let state = format!("{:032x}", rand::random::<u128>());
-    *auth_state.oauth_state.lock().await = Some(state.clone());
-
-    let app_clone = app_handle.clone();
+    let revision = {
+        let mut current = auth_state.revision.lock().await;
+        *current += 1;
+        *current
+    };
 
     tokio::spawn(async move {
-        match chat::auth::start_oauth_flow(&state).await {
-            Ok(token) => {
-                // Валидируем токен
-                match chat::auth::validate_token(&token).await {
-                    Ok(user_info) => {
-                        // Сохраняем в state
-                        let auth: tauri::State<TwitchAuth> = app_clone.state();
-                        *auth.access_token.lock().await = Some(token.clone());
-                        *auth.user_info.lock().await = Some(user_info.clone());
-
-                        // Сохраняем токен в файл
-                        {
-                            let path = auth.token_path.lock().await;
-                            if let Some(ref p) = *path {
-                                let _ = chat::auth::save_token_to_file(p, &token);
-                            }
-                        }
-
-                        // Уведомляем frontend (без токена — только user info)
-                        let payload = AuthSuccessPayload {
-                            login: user_info.login.clone(),
-                            display_name: user_info.display_name.clone(),
-                            user_id: user_info.user_id.clone(),
-                        };
-                        let _ = app_clone.emit("twitch-auth-success", &payload);
-                        log::info!("Twitch OAuth успешно: {}", user_info.login);
-                    }
-                    Err(e) => {
-                        log::error!("Ошибка валидации токена: {}", e);
-                        let _ = app_clone.emit("twitch-auth-error", &e);
+        let result = match chat::auth::start_oauth_flow(&state).await {
+            Ok(token) => chat::auth::validate_token(&token)
+                .await
+                .map(|user| (token, user)),
+            Err(_) => Err(ValidationError::Unavailable),
+        };
+        let auth = app_handle.state::<TwitchAuth>();
+        let Ok(_guard) = auth.current_attempt(revision).await else {
+            return;
+        };
+        match result {
+            Ok((token, user)) => {
+                if let Some(path) = auth.token_path.lock().await.as_ref() {
+                    if chat::auth::save_token_to_file(path, &token).is_err() {
+                        log::warn!("Не удалось сохранить вход Twitch");
                     }
                 }
+                apply_twitch_login(&app_handle, &auth, token, &user).await;
+                let _ = app_handle.emit("twitch-auth-success", &user);
+                log::info!("Twitch OAuth успешно");
             }
-            Err(e) => {
-                log::error!("Ошибка OAuth: {}", e);
-                let _ = app_clone.emit("twitch-auth-error", &e);
+            Err(error) => {
+                log::warn!("Ошибка входа Twitch: {:?}", error);
+                let _ = app_handle.emit("twitch-auth-error", error);
             }
         }
     });
@@ -215,58 +231,39 @@ async fn start_twitch_oauth(
     Ok(())
 }
 
-/// Проверить сохранённую авторизацию Twitch (загружает токен из файла, валидирует).
-/// Вызывается при старте frontend вместо передачи токена из localStorage.
+/// Проверить сохранённый вход. Результат принадлежит конкретному вызову,
+/// поэтому не дублируем его общим событием интерактивного входа.
 #[tauri::command]
 async fn check_twitch_auth(
     app_handle: tauri::AppHandle,
     auth_state: tauri::State<'_, TwitchAuth>,
-) -> Result<Option<chat::auth::TwitchUserInfo>, String> {
-    // Загружаем токен из файла
-    let token = {
+) -> Result<Option<TwitchUserInfo>, ValidationError> {
+    let (revision, token) = {
+        let current = auth_state.revision.lock().await;
         let path = auth_state.token_path.lock().await;
-        match &*path {
-            Some(p) => chat::auth::load_token_from_file(p),
-            None => None,
-        }
+        let path = path.as_ref().ok_or(ValidationError::Unavailable)?;
+        (*current, chat::auth::load_token_from_file(path)?)
     };
 
-    let token = match token {
-        Some(t) => t,
-        None => return Ok(None),
-    };
-
-    // Предварительная проверка формата (только alnum, 20-50 символов)
-    if token.len() < 20 || token.len() > 50 || !token.chars().all(|c| c.is_ascii_alphanumeric()) {
-        // Повреждённый файл — удаляем
-        let path = auth_state.token_path.lock().await;
-        if let Some(ref p) = *path {
-            chat::auth::delete_token_file(p);
-        }
-        return Ok(None);
+    let Some(token) = token else { return Ok(None) };
+    // Не отправляем повреждённые данные и не удаляем их по локальной эвристике.
+    if !(20..=50).contains(&token.len()) || !token.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(ValidationError::Unauthorized);
     }
 
-    // Валидируем через Twitch API
-    match chat::auth::validate_token(&token).await {
-        Ok(user_info) => {
-            *auth_state.access_token.lock().await = Some(token);
-            *auth_state.user_info.lock().await = Some(user_info.clone());
-
-            let payload = AuthSuccessPayload {
-                login: user_info.login.clone(),
-                display_name: user_info.display_name.clone(),
-                user_id: user_info.user_id.clone(),
-            };
-            let _ = app_handle.emit("twitch-auth-success", &payload);
-            Ok(Some(user_info))
+    let result = chat::auth::validate_token(&token).await;
+    let _guard = auth_state.current_attempt(revision).await?;
+    match result {
+        Ok(user) => {
+            apply_twitch_login(&app_handle, &auth_state, token, &user).await;
+            Ok(Some(user))
         }
-        Err(_) => {
-            // Токен невалиден — удаляем файл
-            let path = auth_state.token_path.lock().await;
-            if let Some(ref p) = *path {
-                chat::auth::delete_token_file(p);
+        Err(error) => {
+            if error == ValidationError::Unauthorized {
+                auth_state.clear_login().await;
             }
-            Ok(None)
+            log::warn!("Ошибка проверки входа Twitch: {:?}", error);
+            Err(error)
         }
     }
 }
@@ -277,19 +274,9 @@ async fn logout_twitch(
     app_handle: tauri::AppHandle,
     auth_state: tauri::State<'_, TwitchAuth>,
 ) -> Result<(), String> {
-    // Отзываем токен
-    if let Some(token) = auth_state.access_token.lock().await.take() {
-        let _ = chat::auth::revoke_token(&token).await;
-    }
-    *auth_state.user_info.lock().await = None;
-
-    // Удаляем файл токена
-    {
-        let path = auth_state.token_path.lock().await;
-        if let Some(ref p) = *path {
-            chat::auth::delete_token_file(p);
-        }
-    }
+    let mut revision = auth_state.revision.lock().await;
+    *revision += 1;
+    let token = auth_state.clear_login().await;
 
     // Очищаем badge map везде (возврат к emoji-фолбэку)
     if let Some(ov) = app_handle.try_state::<overlay::OverlayState>() {
@@ -297,7 +284,11 @@ async fn logout_twitch(
     }
     let empty_map: chat::badges::BadgeMap = Default::default();
     let _ = app_handle.emit("badge-map-loaded", &empty_map);
+    drop(revision);
 
+    if let Some(token) = token {
+        let _ = chat::auth::revoke_token(&token).await;
+    }
     Ok(())
 }
 
@@ -485,10 +476,7 @@ async fn save_settings(
 
     // 5. Обновить OBS overlay (настройки + settings stream)
     if let Some(overlay) = app_handle.try_state::<overlay::OverlayState>() {
-        let mut config = overlay.config_state.lock().await;
-        *config = new_settings.clone();
-        drop(config);
-        let _ = overlay.settings_tx.send(new_settings.clone());
+        overlay.update_settings(new_settings.clone()).await;
     }
 
     // 6. Рассылаем всем окнам

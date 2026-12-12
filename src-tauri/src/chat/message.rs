@@ -98,35 +98,72 @@ pub(super) enum Moderation {
 }
 
 impl Moderation {
+    // У окна и оверлея один payload. Канал берём из подключения, получившего
+    // событие, даже если пользователь уже переключился на другой чат.
+    fn event(&self, platform: &str, channel: &str) -> (&'static str, serde_json::Value) {
+        let mut payload = serde_json::json!({ "platform": platform, "channel": channel });
+        let name = match self {
+            Self::Message(id) => {
+                payload["id"] = id.as_str().into();
+                "chat-msg-deleted"
+            }
+            Self::User(username) => {
+                payload["username"] = username.as_str().into();
+                "chat-user-cleared"
+            }
+            Self::Channel => "chat-cleared",
+        };
+        (name, payload)
+    }
+
     /// Останавливаем озвучку до отправки событий в интерфейс.
     pub(super) fn apply(self, app: &tauri::AppHandle, platform: &str, channel: &str) {
         use tauri::{Emitter, Manager};
 
-        let command = match self {
-            Self::Message(id) => {
-                crate::tts::cancel_message(app, platform, channel, &id);
-                let _ = app.emit(
-                    "chat-msg-deleted",
-                    serde_json::json!({ "platform": platform, "id": id }),
-                );
-                format!("delete:{platform}:{id}")
-            }
-            Self::User(username) => {
-                crate::tts::cancel_user(app, platform, channel, &username);
-                let _ = app.emit(
-                    "chat-user-cleared",
-                    serde_json::json!({ "platform": platform, "username": username }),
-                );
-                format!("clear_user:{platform}:{username}")
-            }
-            Self::Channel => {
-                crate::tts::cancel_channel(app, platform, channel);
-                let _ = app.emit("chat-cleared", platform);
-                format!("clear:{platform}")
-            }
-        };
+        match &self {
+            Self::Message(id) => crate::tts::cancel_message(app, platform, channel, id),
+            Self::User(username) => crate::tts::cancel_user(app, platform, channel, username),
+            Self::Channel => crate::tts::cancel_channel(app, platform, channel),
+        }
+        let (name, payload) = self.event(platform, channel);
+        let _ = app.emit(name, &payload);
         if let Some(overlay) = app.try_state::<crate::overlay::OverlayState>() {
-            overlay.command_tx.send(command);
+            overlay.command_tx.send(format!("moderation:{payload}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn moderation_events_include_the_originating_channel() {
+        for platform in ["twitch", "kick"] {
+            for channel in ["old", "new"] {
+                assert_eq!(
+                    Moderation::User("alice".into()).event(platform, channel),
+                    (
+                        "chat-user-cleared",
+                        json!({"platform": platform, "channel": channel, "username": "alice"})
+                    )
+                );
+                assert_eq!(
+                    Moderation::Message("42".into()).event(platform, channel),
+                    (
+                        "chat-msg-deleted",
+                        json!({"platform": platform, "channel": channel, "id": "42"})
+                    )
+                );
+                assert_eq!(
+                    Moderation::Channel.event(platform, channel),
+                    (
+                        "chat-cleared",
+                        json!({"platform": platform, "channel": channel})
+                    )
+                );
+            }
         }
     }
 }

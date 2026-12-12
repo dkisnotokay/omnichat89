@@ -71,6 +71,13 @@ fn describe(record: &Record<'_>) -> Option<String> {
         _ if message.contains("403") => "http-403",
         _ if message.contains("429") => "http-429",
         _ if message.contains("таймаут") || message.contains("timeout") => "timeout",
+        _ if message.contains("viewer poller") => match () {
+            _ if message.contains("incomplete") => "viewers-incomplete",
+            _ if message.contains("invalidjson") => "viewers-invalid-json",
+            _ if message.contains("graphql") => "viewers-graphql",
+            _ if message.contains("http(") => "viewers-http",
+            _ => "viewers-network",
+        },
         _ if message.contains("переполн") => "queue-full",
         _ if message.contains("синтез") || message.contains("prefetch") => "synthesis",
         _ if message.contains("аудио")
@@ -84,6 +91,12 @@ fn describe(record: &Record<'_>) -> Option<String> {
         _ if message.contains("подключен") => "connection",
         _ if message.contains("websocket") || message.contains("поток заверш") => {
             "stream"
+        }
+        _ if message.contains("входа twitch") && message.contains("unauthorized") => {
+            "auth-rejected"
+        }
+        _ if message.contains("входа twitch") && message.contains("unavailable") => {
+            "auth-unavailable"
         }
         _ if message.contains("oauth") || message.contains("токен") => "auth",
         _ if message.contains("бейдж") => "badges",
@@ -143,6 +156,21 @@ mod tests {
         );
         assert!(entry(Level::Info, "omnichat_lib").is_none());
         assert!(entry(Level::Warn, "other_crate").is_none());
+    }
+
+    #[test]
+    fn viewer_failures_only_record_the_category() {
+        let line = describe(
+            &Record::builder()
+                .args(format_args!("Viewer poller (twitch): Incomplete"))
+                .level(Level::Warn)
+                .module_path(Some("omnichat_lib::chat::viewers"))
+                .line(Some(11))
+                .build(),
+        )
+        .unwrap();
+        assert!(line.ends_with("::viewers:11 viewers-incomplete"));
+        assert!(!line.contains("twitch"));
     }
 
     #[test]

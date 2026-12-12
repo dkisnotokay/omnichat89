@@ -15,7 +15,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import type { ChatMessage, Platform } from "../types";
 import { createConnection, type ConnectionStatus } from "../connection";
-import { ChatModeration } from "../moderation";
+import { ChatModeration, messageKey, type ChatScope } from "../moderation";
 import { settings } from "./settings";
 
 /** Лимит сообщений в буфере — из настроек (fallback 500) */
@@ -133,7 +133,7 @@ export async function initChatListeners() {
   await listen<ChatMessage>("chat-message", (event) => {
     const msg = moderation.incoming(event.payload, get(messages));
     if (!msg) return;
-    const key = msg.platform + ":" + msg.id;
+    const key = messageKey(msg);
     if (visibleIds.has(key)) return;
     visibleIds.add(key);
     const limit = maxMessages();
@@ -143,7 +143,7 @@ export async function initChatListeners() {
         // Подсчитываем удаляемые сообщения для корректировки счётчиков
         const trimmed = updated.slice(0, updated.length - limit);
         for (const m of trimmed) {
-          visibleIds.delete(m.platform + ":" + m.id);
+          visibleIds.delete(messageKey(m));
           if (m.platform === "twitch") twitchMessageCount.update((n) => Math.max(0, n - 1));
           else if (m.platform === "kick") kickMessageCount.update((n) => Math.max(0, n - 1));
         }
@@ -165,12 +165,12 @@ export async function initChatListeners() {
   }
 
   // Старые события удаления содержали только ID.
-  await listen<string | { platform: Platform; id: string }>("chat-msg-deleted", ({ payload }) => {
+  await listen<string | (ChatScope & { id: string })>("chat-msg-deleted", ({ payload }) => {
     const event = typeof payload === "string" ? { id: payload } : payload;
     messages.update((msgs) => moderation.apply(msgs, event));
   });
 
-  await listen<{ platform: Platform; username: string }>("chat-user-cleared", ({ payload }) => {
+  await listen<ChatScope & { username: string }>("chat-user-cleared", ({ payload }) => {
     messages.update((msgs) => moderation.apply(msgs, payload));
   });
 
@@ -181,8 +181,9 @@ export async function initChatListeners() {
     else if (platform === "kick" && get(kickStatus) !== "disconnected") kickViewers.set(viewers);
   });
 
-  await listen<Platform>("chat-cleared", ({ payload }) => {
-    messages.update((msgs) => moderation.apply(msgs, { platform: payload }));
+  await listen<Platform | ChatScope>("chat-cleared", ({ payload }) => {
+    const scope = typeof payload === "string" ? { platform: payload } : payload;
+    messages.update((msgs) => moderation.apply(msgs, scope));
   });
 }
 

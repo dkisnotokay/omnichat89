@@ -733,7 +733,7 @@ fn dispatch_chat_message(app: &tauri::AppHandle, msg: ChatMessage) {
     crate::tts::try_enqueue(app, &msg);
     let _ = app.emit("chat-message", &msg);
     if let Some(overlay) = app.try_state::<crate::overlay::OverlayState>() {
-        let _ = overlay.chat_tx.send(msg);
+        overlay.send_chat(msg);
     }
 }
 
@@ -1460,6 +1460,7 @@ mod tests {
 
         let mut established = false;
         let mut subscribed = false;
+        let mut received = 0;
         let mut chat_events = 0;
         let deadline = tokio::time::sleep(std::time::Duration::from_secs(25));
         tokio::pin!(deadline);
@@ -1482,6 +1483,7 @@ mod tests {
                                 _ if confirms_subscription(&pm, &room) => subscribed = true,
                                 "pusher:error" => println!("  pusher error"),
                                 e if e.contains("ChatMessage") => {
+                                    received += 1;
                                     let data_str = pm.data.as_str().map(|s| s.to_string())
                                         .unwrap_or_else(|| pm.data.to_string());
                                     if parse_kick_message(&data_str, &slug).is_some() {
@@ -1502,14 +1504,20 @@ mod tests {
         }
 
         println!(
-            "kick pusher: established={} subscribed={} parsed_msgs={}",
-            established, subscribed, chat_events
+            "kick pusher: established={established} subscribed={subscribed} received_msgs={received} parsed_msgs={chat_events}"
         );
         assert!(
             established,
             "Pusher connection_established не получен — app key протух?"
         );
         assert!(subscribed, "Подписка на chatroom не подтверждена");
+        if received == 0 {
+            println!("kick pusher: за время проверки сообщений не было, разбор не проверен");
+        }
+        assert_eq!(
+            chat_events, received,
+            "Kick: не все сообщения удалось разобрать"
+        );
     }
 }
 

@@ -342,13 +342,8 @@ body {
   var overlayToken = new URLSearchParams(window.location.search).get('token') || '';
   var authQuery = '?token=' + encodeURIComponent(overlayToken);
 
-  // Загрузка начальных настроек
-  fetch('/overlay/settings' + authQuery)
-    .then(function(r) { return r.json(); })
-    .then(applySettings)
-    .catch(function() {});
-
-  // SSE стрим обновлений настроек
+  // Первая запись при каждой подписке — текущие настройки. Отдельный GET
+  // мог прийти позже потока и откатить более свежие изменения оформления.
   var settingsSource = new EventSource('/overlay/settings/stream' + authQuery);
   settingsSource.onmessage = function(e) {
     try { applySettings(JSON.parse(e.data)); } catch(_) {}
@@ -402,19 +397,36 @@ body {
     return '';
   }
 
-  // События модерации и чата идут разными потоками. Сохраняем только ID.
+  function channelName(value) {
+    return typeof value === 'string' ? value.trim().replace(/^#+/, '').trim().toLowerCase() : '';
+  }
+
+  function chatSelector(platform, channel) {
+    var selector = platform ? '[data-platform="' + CSS.escape(platform) + '"]' : '';
+    if (channel != null) selector += '[data-channel="' + CSS.escape(channel) + '"]';
+    return selector;
+  }
+
+  // Модерация и чат идут разными потоками. ID уникален в пределах канала.
   var deletedIds = new Set();
-  function rememberDeleted(platform, id) {
+  function rememberDeleted(platform, channel, id) {
     if (!platform || !id) return;
-    var key = platform + ':' + id;
+    var key = JSON.stringify([platform, channel, id]);
     deletedIds.delete(key);
     deletedIds.add(key);
     if (deletedIds.size > 512) deletedIds.delete(deletedIds.values().next().value);
   }
 
-  function messageById(platform, id) {
+  function wasDeleted(msg, id) {
+    if (!id || !deletedIds.size) return false;
+    // У старой команды delete:platform:id канал отсутствовал.
+    return deletedIds.has(JSON.stringify([msg.platform, msg.channel, id]))
+      || deletedIds.has(JSON.stringify([msg.platform, null, id]));
+  }
+
+  function messageById(msg, id) {
     if (!id) return null;
-    return chatEl.querySelector('[data-platform="' + CSS.escape(platform) + '"][data-id="' + CSS.escape(id) + '"]');
+    return chatEl.querySelector(chatSelector(msg.platform, msg.channel) + '[data-id="' + CSS.escape(id) + '"]');
   }
 
   function renderMessage(msg) {
@@ -431,6 +443,7 @@ body {
     if (msg.id) el.setAttribute('data-id', msg.id);
     if (msg.username) el.setAttribute('data-username', msg.username.toLowerCase());
     if (msg.platform) el.setAttribute('data-platform', msg.platform);
+    el.setAttribute('data-channel', msg.channel);
     // Время прибытия — для авто-скрытия (msg.timestamp может отставать от реального)
     el.setAttribute('data-ts', String(Date.now()));
     var html = '';
@@ -441,8 +454,8 @@ body {
     }
 
     // Reply (цитата)
-    var parent = messageById(msg.platform, msg.reply_id);
-    var parentDeleted = (msg.reply_id && deletedIds.has(msg.platform + ':' + msg.reply_id))
+    var parent = messageById(msg, msg.reply_id);
+    var parentDeleted = wasDeleted(msg, msg.reply_id)
       || (parent && parent.classList.contains('msg-deleted'));
     if (!msg.deleted && msg.reply_to && !parentDeleted) {
       if (msg.reply_id) el.setAttribute('data-reply-id', msg.reply_id);
@@ -573,14 +586,42 @@ body {
 
   /* ═══════ SSE chat с автопереподключением ═══════ */
   var sseRetry = 0;
+  // Сохраняем только границы очисток, без текста. Обратный порядок доставки
+  // тоже возможен: команда уже в OBS, а старое сообщение ещё в пути.
+  var recentClears = [];
+  var lastControlId = '';
+  function resetControlIds() {
+    // Перезапуск после перевода часов назад. Все прежние строки старше
+    // любой новой команды, даже если у них больше номер.
+    recentClears.length = 0;
+    lastControlId = '0';
+    for (var i = 0; i < chatEl.children.length; i++) chatEl.children[i].controlId = 0;
+  }
+
   function connectSSE() {
+    // Чат не отдаёт историю. Номер первой строки на новой подписке не может
+    // быть ниже уже полученных к моменту подключения команд того же процесса.
+    var lowerBound = Number(lastControlId);
     var source = new EventSource('/overlay/events' + authQuery);
     source.onopen = function() { sseRetry = 0; };
     source.onmessage = function(e) {
       try {
         var msg = JSON.parse(e.data);
-        if (deletedIds.has(msg.platform + ':' + msg.id) || messageById(msg.platform, msg.id)) return;
-        chatEl.appendChild(renderMessage(msg));
+        msg.channel = channelName(msg.channel);
+        if (wasDeleted(msg, msg.id) || messageById(msg, msg.id)) return;
+        var el = renderMessage(msg);
+        // SSE id строки — номер последней команды к моменту отправки из приложения.
+        // Равенство означает, что сообщение пришло уже ПОСЛЕ этой команды.
+        if (e.lastEventId) {
+          el.controlId = Number(e.lastEventId);
+          if (el.controlId < lowerBound && Number(lastControlId) >= lowerBound) resetControlIds();
+          lowerBound = 0;
+          for (var i = recentClears.length - 1; i >= 0; i--) {
+            if (el.controlId >= recentClears[i].id) break;
+            if (!applyClear(el, recentClears[i])) return;
+          }
+        }
+        chatEl.appendChild(el);
         trimMessages();
       } catch(_) {}
     };
@@ -601,7 +642,7 @@ body {
   }
 
   function markDeleted(el) {
-    rememberDeleted(el.getAttribute('data-platform'), el.getAttribute('data-id'));
+    rememberDeleted(el.getAttribute('data-platform'), el.getAttribute('data-channel'), el.getAttribute('data-id'));
     if (el.classList.contains('msg-deleted')) return;
     el.classList.add('msg-deleted');
     hideQuote(el);
@@ -612,47 +653,95 @@ body {
   }
 
   function hideDeletedParent(el) {
-    rememberDeleted(el.getAttribute('data-platform'), el.getAttribute('data-reply-id'));
+    rememberDeleted(el.getAttribute('data-platform'), el.getAttribute('data-channel'), el.getAttribute('data-reply-id'));
     hideQuote(el);
   }
 
-  // Принимаем также старый формат без платформы (delete:id и clear_user:username).
-  function moderate(field, value) {
-    var scoped = /^(twitch|kick):(.+)$/.exec(value);
-    var platform = scoped ? '[data-platform="' + scoped[1] + '"]' : '';
-    var key = scoped ? scoped[2] : value;
-    if (!key) return;
-    if (field === 'id' && scoped) rememberDeleted(scoped[1], key);
-    var suffix = '="' + CSS.escape(field === 'username' ? key.toLowerCase() : key) + '"]';
-    chatEl.querySelectorAll(platform + '[data-' + field + suffix).forEach(markDeleted);
-    chatEl.querySelectorAll(platform + '[data-reply-' + field + suffix).forEach(hideDeletedParent);
+  // false — убрать строку полностью (кнопка «Очистить чат»). Модерация
+  // площадки, как и в окне приложения, оставляет отметку об удалении.
+  function applyClear(el, op) {
+    if (op.id && el.controlId >= op.id) return true;
+    if (!op.platform && !op.username) return false;
+    if (op.platform && el.getAttribute('data-platform') !== op.platform) return true;
+    if (op.channel && el.getAttribute('data-channel') !== op.channel) return true;
+    if (!op.username || el.getAttribute('data-reply-username') === op.username) hideDeletedParent(el);
+    if (!op.username || el.getAttribute('data-username') === op.username) markDeleted(el);
+    return true;
   }
 
-  /* ═══════ SSE control (clear/delete/clear_user) с автопереподключением ═══════ */
+  function clearRows(id, platform, channel, username) {
+    var op = { id: id, platform: platform, channel: channel, username: username };
+    if (id) {
+      recentClears.push(op);
+      if (recentClears.length > 256) recentClears.shift();
+    }
+    var rows = chatEl.children;
+    for (var i = rows.length - 1; i >= 0; i--) {
+      if (!applyClear(rows[i], op)) chatEl.removeChild(rows[i]);
+    }
+    if (!id || (!platform && !username)) return;
+    // У нового ответа может быть старый удалённый оригинал. Скрываем только цитату.
+    for (var j = 0; j < rows.length; j++) {
+      var el = rows[j];
+      var parent = el.getAttribute('data-reply-id');
+      if (!parent || el.controlId < id) continue;
+      var scope = { platform: el.getAttribute('data-platform'), channel: el.getAttribute('data-channel') };
+      if (wasDeleted(scope, parent)) hideQuote(el);
+    }
+  }
+
+  function moderate(platform, channel, field, key, id) {
+    if (!field) return clearRows(id, platform, channel);
+    if (typeof key !== 'string' || !key.trim()) return;
+    if (field === 'username') return clearRows(id, platform, channel, key.toLowerCase());
+    // Удаление по точному ID действует даже при опережении оригинала.
+    rememberDeleted(platform, channel, key);
+    var selector = chatSelector(platform, channel);
+    var suffix = '="' + CSS.escape(key) + '"]';
+    chatEl.querySelectorAll(selector + '[data-id' + suffix).forEach(markDeleted);
+    chatEl.querySelectorAll(selector + '[data-reply-id' + suffix).forEach(hideDeletedParent);
+  }
+
+  function channelModeration(data, id) {
+    var event;
+    try { event = JSON.parse(data); } catch (_) { return; }
+    if (!event || (event.platform !== 'twitch' && event.platform !== 'kick')) return;
+    var channel = channelName(event.channel);
+    if (!channel) return;
+    // Только точная пара platform + channel означает очистку всего канала.
+    var field = 'id' in event ? 'id' : ('username' in event ? 'username' : null);
+    if (Object.keys(event).length !== (field ? 3 : 2)) return;
+    moderate(event.platform, channel, field, event[field], id);
+  }
+
+  // Старый формат без канала, иногда и без платформы (delete:id).
+  function legacyModeration(field, value, id) {
+    var scoped = /^(twitch|kick):(.+)$/.exec(value);
+    moderate(scoped ? scoped[1] : '', null, field, scoped ? scoped[2] : value, id);
+  }
+
+  /* ═══════ SSE control с автопереподключением ═══════ */
   var ctrlRetry = 0;
-  var lastControlId = '';
   function connectControl() {
     var resume = lastControlId ? '&since=' + encodeURIComponent(lastControlId) : '';
-    var ctrlSource = new EventSource('/overlay/control' + authQuery + '&v=2' + resume);
+    var ctrlSource = new EventSource('/overlay/control' + authQuery + '&v=3' + resume);
     ctrlSource.onopen = function() { ctrlRetry = 0; };
     ctrlSource.onmessage = function(e) {
+      var id = Number(e.lastEventId) || 0;
+      if (id && id < Number(lastControlId)) resetControlIds();
       if (e.lastEventId) lastControlId = e.lastEventId;
       var cmd = e.data;
       if (cmd === 'clear') {
         // Полная ручная очистка (кнопка в приложении / выход)
-        chatEl.innerHTML = '';
+        clearRows(id);
+      } else if (cmd.indexOf('moderation:') === 0) {
+        channelModeration(cmd.substring('moderation:'.length), id);
       } else if (cmd.indexOf('clear:') === 0) {
-        // Модераторская очистка чата одной платформы (clear:twitch / clear:kick)
-        var platform = cmd.substring(6);
-        var pEls = chatEl.querySelectorAll('[data-platform="' + CSS.escape(platform) + '"]');
-        for (var p = 0; p < pEls.length; p++) {
-          hideDeletedParent(pEls[p]);
-          markDeleted(pEls[p]);
-        }
+        if (cmd.length > 6) clearRows(id, cmd.substring(6), null);
       } else if (cmd.indexOf('delete:') === 0) {
-        moderate('id', cmd.substring(7));
+        legacyModeration('id', cmd.substring(7), id);
       } else if (cmd.indexOf('clear_user:') === 0) {
-        moderate('username', cmd.substring(11));
+        legacyModeration('username', cmd.substring(11), id);
       } else if (cmd.indexOf('viewers:') === 0) {
         // Формат: viewers:<platform>:<число|null>
         var vrest = cmd.substring(8);

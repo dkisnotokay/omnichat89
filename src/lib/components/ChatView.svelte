@@ -9,6 +9,7 @@
    */
   import { tick } from "svelte";
   import { messages } from "../stores/chat";
+  import { messageKey } from "../moderation";
   import { settings } from "../stores/settings";
   import { getStrings } from "../i18n";
   import ChatMessageComponent from "./ChatMessage.svelte";
@@ -65,7 +66,7 @@
     bind:this={chatContainer}
     onscroll={handleScroll}
   >
-    {#each $messages as msg (msg.platform + ":" + msg.id)}
+    {#each $messages as msg (messageKey(msg))}
       <ChatMessageComponent
         {msg}
         showTimestamp={$settings.showTimestamp}

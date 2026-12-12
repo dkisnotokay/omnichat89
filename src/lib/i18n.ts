@@ -134,6 +134,7 @@ export interface I18nStrings {
   msgCount: string;
   logout: string;
   loginTwitch: string;
+  reloginTwitch: string;
   ttsQueue: string;
   ttsSkip: string;
   ttsSkipHint: string;
@@ -285,6 +286,7 @@ const ru: I18nStrings = {
   msgCount: "сообщ.",
   logout: "Выйти",
   loginTwitch: "🔗 Войти через Twitch",
+  reloginTwitch: "Войдите в Twitch заново",
   ttsQueue: "В очереди",
   ttsSkip: "⏭ Пропустить",
   ttsSkipHint: "Прервать текущую фразу и перейти к следующей",
@@ -432,6 +434,7 @@ const en: I18nStrings = {
   msgCount: "msgs",
   logout: "Logout",
   loginTwitch: "🔗 Login with Twitch",
+  reloginTwitch: "Sign in to Twitch again",
   ttsQueue: "Queue",
   ttsSkip: "⏭ Skip",
   ttsSkipHint: "Stop the current message and move to the next one",

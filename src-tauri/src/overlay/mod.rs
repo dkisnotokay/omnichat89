@@ -74,7 +74,7 @@ fn publish_status(app_handle: &tauri::AppHandle, status: OverlayServerStatus) {
 #[derive(Clone)]
 pub struct OverlayState {
     /// Broadcast канал для сообщений чата (Twitch/Kick → SSE).
-    pub chat_tx: broadcast::Sender<ChatMessage>,
+    pub chat_tx: broadcast::Sender<(u64, ChatMessage)>,
     /// Broadcast канал для обновлений настроек.
     pub settings_tx: broadcast::Sender<AppSettings>,
     /// Broadcast канал для управляющих команд (clear и т.д.).
@@ -87,6 +87,30 @@ pub struct OverlayState {
     pub shutdown_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     /// Секретный токен для аутентификации запросов.
     pub overlay_secret: String,
+}
+
+impl OverlayState {
+    /// Метка берётся при отправке, пока строка ещё не попала в буфер SSE.
+    pub(crate) fn send_chat(&self, msg: ChatMessage) {
+        let _ = self.chat_tx.send((self.command_tx.cursor(), msg));
+    }
+
+    /// Снимок и отправка обновления всегда идут в одном порядке.
+    pub(crate) async fn update_settings(&self, settings: AppSettings) {
+        let mut current = self.config_state.lock().await;
+        *current = settings.clone();
+        let _ = self.settings_tx.send(settings);
+    }
+
+    /// Подписываемся под тем же замком, что используется при обновлении настроек.
+    /// При отставании EventSource подключится снова и получит актуальный снимок.
+    async fn settings_updates(&self) -> impl tokio_stream::Stream<Item = AppSettings> + 'static {
+        let current = self.config_state.lock().await;
+        let updates = BroadcastStream::new(self.settings_tx.subscribe())
+            .take_while(Result::is_ok)
+            .filter_map(Result::ok);
+        tokio_stream::iter([current.clone()]).chain(updates)
+    }
 }
 
 /// Проверить аутентификацию overlay запроса.
@@ -217,9 +241,11 @@ async fn serve_chat_sse(
     }
     let rx = state.chat_tx.subscribe();
     let stream = BroadcastStream::new(rx).filter_map(|result| match result {
-        Ok(msg) => {
+        Ok((cursor, msg)) => {
             let json = serde_json::to_string(&msg).ok()?;
-            Some(Ok::<_, Infallible>(Event::default().data(json)))
+            Some(Ok::<_, Infallible>(
+                Event::default().id(cursor.to_string()).data(json),
+            ))
         }
         Err(_) => None,
     });
@@ -252,13 +278,9 @@ async fn serve_settings_sse(
     if !check_auth(&query, &state.overlay_secret) {
         return (StatusCode::FORBIDDEN, "403 Forbidden").into_response();
     }
-    let rx = state.settings_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|result| match result {
-        Ok(settings) => {
-            let json = serde_json::to_string(&settings).ok()?;
-            Some(Ok::<_, Infallible>(Event::default().data(json)))
-        }
-        Err(_) => None,
+    let stream = state.settings_updates().await.filter_map(|settings| {
+        let json = serde_json::to_string(&settings).ok()?;
+        Some(Ok::<_, Infallible>(Event::default().data(json)))
     });
 
     Sse::new(stream).keep_alive(
@@ -286,4 +308,60 @@ async fn serve_control_sse(
             .interval(std::time::Duration::from_secs(15))
             .text("ping"),
     ).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overlay() -> OverlayState {
+        OverlayState {
+            chat_tx: broadcast::channel(8).0,
+            settings_tx: broadcast::channel(1).0,
+            command_tx: Default::default(),
+            config_state: Default::default(),
+            badge_map: Default::default(),
+            shutdown_tx: Default::default(),
+            overlay_secret: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_messages_keep_their_position_relative_to_clear() {
+        let overlay = overlay();
+        let mut rx = overlay.chat_tx.subscribe();
+        let message = |id| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "platform": "kick", "username": "alice", "display_name": "Alice",
+                "message": "hi", "badges": [], "emotes": [], "timestamp": 1, "channel": "room"
+            }))
+            .unwrap()
+        };
+        overlay.send_chat(message("old"));
+        overlay.command_tx.send("clear".into());
+        let clear = overlay.command_tx.cursor();
+        overlay.send_chat(message("new"));
+        assert!(rx.try_recv().unwrap().0 < clear);
+        assert_eq!(rx.try_recv().unwrap().0, clear);
+    }
+
+    #[tokio::test]
+    async fn settings_stream_starts_with_snapshot_and_refreshes_after_a_gap() {
+        let overlay = overlay();
+        let mut stream = overlay.settings_updates().await;
+        let mut settings = AppSettings::default();
+        assert_eq!(stream.next().await.unwrap().font_size, settings.font_size);
+        settings.font_size = 27;
+        overlay.update_settings(settings.clone()).await;
+        assert_eq!(stream.next().await.unwrap().font_size, 27);
+        drop(stream);
+
+        settings.font_size = 31;
+        overlay.update_settings(settings.clone()).await;
+        let mut resumed = overlay.settings_updates().await;
+        assert_eq!(resumed.next().await.unwrap().font_size, 31);
+        overlay.update_settings(settings.clone()).await;
+        overlay.update_settings(settings).await;
+        assert!(resumed.next().await.is_none());
+    }
 }
