@@ -10,6 +10,7 @@
 
 mod chat;
 mod config;
+mod diagnostics;
 mod fonts;
 pub mod overlay;
 mod tts;
@@ -37,6 +38,35 @@ pub struct TrayMenuState {
 // Команды чата
 // ═══════════════════════════════════════════════════════════
 
+// Дождаться выхода старого обработчика, чтобы он не поставил реплику в очередь
+// после отключения и не прислал статус в уже открытый другой канал.
+async fn stop_task(slot: &Mutex<Option<tokio::task::JoinHandle<()>>>) {
+    let task = slot.lock().await.take();
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disconnect_waits_for_pending_work_to_be_dropped_and_can_repeat() {
+        let (sender, mut receiver) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            let _ = sender.send(());
+        });
+        let slot = Mutex::new(Some(worker));
+        stop_task(&slot).await;
+        assert_eq!(receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+        stop_task(&slot).await;
+        assert!(slot.lock().await.is_none());
+    }
+}
+
 /// Подключиться к Twitch каналу.
 /// Вызывается из frontend: `invoke("connect_twitch", { channel: "channelname" })`
 ///
@@ -52,9 +82,7 @@ async fn connect_twitch(
 ) -> Result<(), String> {
     // Если уже подключены — останавливаем предыдущую задачу
     state.should_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    if let Some(handle) = state.task_handle.lock().await.take() {
-        handle.abort();
-    }
+    stop_task(&state.task_handle).await;
 
     // Обновляем текущий канал
     *state.current_channel.lock().await = Some(channel.clone());
@@ -97,9 +125,7 @@ async fn connect_twitch(
     let should_stop = Arc::clone(&state.should_stop);
 
     // Запускаем опрос числа зрителей (предыдущий — останавливаем)
-    if let Some(handle) = state.viewer_task.lock().await.take() {
-        handle.abort();
-    }
+    stop_task(&state.viewer_task).await;
     *state.viewer_task.lock().await = Some(chat::viewers::spawn_twitch_poller(
         app_handle.clone(),
         channel.clone(),
@@ -118,12 +144,17 @@ async fn connect_twitch(
 /// Отключиться от Twitch канала.
 /// Вызывается из frontend: `invoke("disconnect_twitch")`
 #[tauri::command]
-async fn disconnect_twitch(state: tauri::State<'_, TwitchState>) -> Result<(), String> {
+async fn disconnect_twitch(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, TwitchState>,
+) -> Result<(), String> {
     state.should_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    *state.current_channel.lock().await = None;
-    if let Some(handle) = state.viewer_task.lock().await.take() {
-        handle.abort();
+    stop_task(&state.task_handle).await;
+    stop_task(&state.viewer_task).await;
+    if let Some(channel) = state.current_channel.lock().await.take() {
+        tts::cancel_channel(&app_handle, "twitch", &channel);
     }
+    chat::viewers::emit_viewers(&app_handle, "twitch", None);
     Ok(())
 }
 
@@ -280,30 +311,28 @@ async fn connect_kick(
 ) -> Result<(), String> {
     // Если уже подключены — останавливаем предыдущую задачу
     state.should_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    if let Some(handle) = state.task_handle.lock().await.take() {
-        handle.abort();
-    }
+    stop_task(&state.task_handle).await;
 
     // Обновляем текущий канал
     *state.current_channel.lock().await = Some(channel.clone());
 
-    // Получаем chatroom_id (+ channel_id для Kicks-подарков) через Kick API
-    let (chatroom_id, kick_channel_id) = chat::kick::fetch_chatroom_id(&channel).await?;
-
-    // Клонируем Arc для фоновой задачи
+    // Старый опрос нужно остановить, даже если API нового канала недоступен.
+    stop_task(&state.viewer_task).await;
+    let viewer_task = Arc::clone(&state.viewer_task);
     let should_stop = Arc::clone(&state.should_stop);
 
-    // Запускаем опрос числа зрителей (предыдущий — останавливаем)
-    if let Some(handle) = state.viewer_task.lock().await.take() {
-        handle.abort();
-    }
-    *state.viewer_task.lock().await = Some(chat::viewers::spawn_kick_poller(
-        app_handle.clone(),
-        channel.clone(),
-    ));
-
-    // Запускаем чтение чата в фоновой задаче
+    // Запрос ID тоже отменяется кнопкой отключения, даже если API не отвечает.
     let handle = tokio::spawn(async move {
+        let (chatroom_id, kick_channel_id) = match chat::kick::fetch_chatroom_id(&channel).await {
+            Ok(ids) => ids,
+            Err(error) => {
+                let _ = app_handle.emit("kick-chat-error", error);
+                return;
+            }
+        };
+        let mut poller = viewer_task.lock().await;
+        *poller = Some(chat::viewers::spawn_kick_poller(app_handle.clone(), channel.clone()));
+        drop(poller);
         chat::kick::connect_and_listen(
             channel,
             chatroom_id,
@@ -320,12 +349,17 @@ async fn connect_kick(
 
 /// Отключиться от Kick канала.
 #[tauri::command]
-async fn disconnect_kick(state: tauri::State<'_, KickState>) -> Result<(), String> {
+async fn disconnect_kick(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, KickState>,
+) -> Result<(), String> {
     state.should_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    *state.current_channel.lock().await = None;
-    if let Some(handle) = state.viewer_task.lock().await.take() {
-        handle.abort();
+    stop_task(&state.task_handle).await;
+    stop_task(&state.viewer_task).await;
+    if let Some(channel) = state.current_channel.lock().await.take() {
+        tts::cancel_channel(&app_handle, "kick", &channel);
     }
+    chat::viewers::emit_viewers(&app_handle, "kick", None);
     Ok(())
 }
 
@@ -334,7 +368,7 @@ async fn disconnect_kick(state: tauri::State<'_, KickState>) -> Result<(), Strin
 #[tauri::command]
 async fn clear_overlay_chat(app_handle: tauri::AppHandle) -> Result<(), String> {
     if let Some(overlay) = app_handle.try_state::<overlay::OverlayState>() {
-        let _ = overlay.command_tx.send("clear".to_string());
+        overlay.command_tx.send("clear".to_string());
     }
     Ok(())
 }
@@ -429,31 +463,14 @@ async fn save_settings(
         *current = new_settings.clone();
     }
 
-    // 2. Сохранить на диск
-    config::save_to_file(&config_state.config_path, &new_settings)?;
+    // 2. Остановка не должна зависеть от скорости и доступности диска.
+    tts_state.set_settings(&app_handle, new_settings.to_tts_settings());
 
-    // 3. Обновить TTS настройки
-    let tts_settings = new_settings.to_tts_settings();
-    let was_enabled = {
-        let s = tts_state.settings.lock().await;
-        s.enabled
-    };
-    let new_enabled = tts_settings.enabled;
-    *tts_state.settings.lock().await = tts_settings;
+    // 3. Сохранить на диск
+    config::save_to_file(&config_state.config_path, &new_settings)
+        .inspect_err(|_| log::error!("Не удалось сохранить настройки"))?;
 
-    // 4. Если TTS выключили — очистить очередь
-    if was_enabled && !new_enabled {
-        tts_state
-            .clear_queue
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        tts_state
-            .skip_current
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        tts_state.notify.notify_one();
-        log::info!("TTS выключен — очередь очищена");
-    }
-
-    // 5. Синхронизировать трей: галочки + язык (если трей создан)
+    // 4. Синхронизировать трей: галочки + язык (если трей создан)
     if let Some(tray_state) = app_handle.try_state::<TrayMenuState>() {
         let _ = tray_state.tts_check.set_checked(new_settings.tts_enabled);
         let _ = tray_state.aot_check.set_checked(new_settings.always_on_top);
@@ -466,7 +483,7 @@ async fn save_settings(
         let _ = tray_state.quit.set_text(if is_en { "Exit" } else { "Выход" });
     }
 
-    // 6. Обновить OBS overlay (настройки + settings stream)
+    // 5. Обновить OBS overlay (настройки + settings stream)
     if let Some(overlay) = app_handle.try_state::<overlay::OverlayState>() {
         let mut config = overlay.config_state.lock().await;
         *config = new_settings.clone();
@@ -474,10 +491,10 @@ async fn save_settings(
         let _ = overlay.settings_tx.send(new_settings.clone());
     }
 
-    // 7. Рассылаем всем окнам
+    // 6. Рассылаем всем окнам
     let _ = app_handle.emit("settings-changed", &new_settings);
 
-    // 8. Перезапустить overlay сервер при смене порта
+    // 7. Перезапустить overlay сервер при смене порта
     if new_settings.overlay_port != old_overlay_port {
         if let Some(overlay) = app_handle.try_state::<overlay::OverlayState>() {
             overlay::restart_overlay_server(
@@ -498,21 +515,21 @@ async fn save_settings(
 
 /// Пропустить текущее TTS сообщение.
 #[tauri::command]
-async fn tts_skip(state: tauri::State<'_, tts::TtsState>) -> Result<(), String> {
-    state
-        .skip_current
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    state.notify.notify_one();
+async fn tts_skip(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, tts::TtsState>,
+) -> Result<(), String> {
+    state.skip(&app_handle);
     Ok(())
 }
 
-/// Очистить очередь TTS.
+/// Прервать текущую речь и удалить все ожидающие реплики.
 #[tauri::command]
-async fn tts_clear_queue(state: tauri::State<'_, tts::TtsState>) -> Result<(), String> {
-    state
-        .clear_queue
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    state.notify.notify_one();
+async fn tts_clear_queue(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, tts::TtsState>,
+) -> Result<(), String> {
+    state.stop_all(&app_handle);
     Ok(())
 }
 
@@ -628,24 +645,10 @@ fn setup_tray(
                         let new_settings = settings.clone();
                         drop(settings);
 
-                        // Сохранить на диск
-                        let _ =
-                            config::save_to_file(&config_state.config_path, &new_settings);
-
-                        // Обновить TTS state
-                        let tts_settings = new_settings.to_tts_settings();
-                        if !tts_settings.enabled {
-                            tts_state.clear_queue.store(
-                                true,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                            tts_state.skip_current.store(
-                                true,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                            tts_state.notify.notify_one();
+                        tts_state.set_settings(&app, new_settings.to_tts_settings());
+                        if config::save_to_file(&config_state.config_path, &new_settings).is_err() {
+                            log::error!("Не удалось сохранить настройки");
                         }
-                        *tts_state.settings.lock().await = tts_settings;
 
                         // Уведомить frontend
                         let _ = app.emit("settings-changed", &new_settings);
@@ -669,7 +672,7 @@ fn setup_tray(
                 "quit" => {
                     // Очищаем overlay перед выходом
                     if let Some(overlay) = app.try_state::<overlay::OverlayState>() {
-                        let _ = overlay.command_tx.send("clear".to_string());
+                        overlay.command_tx.send("clear".to_string());
                     }
                     // Небольшая задержка, чтобы overlay успел получить команду
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -713,6 +716,7 @@ fn setup_tray(
 /// Запуск Tauri-приложения.
 /// Вызывается из main.rs.
 pub fn run() {
+    diagnostics::init();
     tauri::Builder::default()
         // Плагины
         // Single instance ДОЛЖЕН идти первым: второй запуск приложения не создаёт
@@ -739,6 +743,9 @@ pub fn run() {
         .manage(tts::TtsState::default())
         // Инициализация при старте
         .setup(|app| {
+            if let Ok(dir) = app.path().app_log_dir() {
+                diagnostics::start_writer(dir);
+            }
             // 1. Загрузить настройки из файла
             let path = config::config_path(&app.handle());
             let settings = config::load_from_file(&path);
@@ -754,9 +761,7 @@ pub fn run() {
             // 2. Инициализировать TTS настройками из конфига
             let tts_settings = settings.to_tts_settings();
             let tts_state: tauri::State<tts::TtsState> = app.state();
-            tauri::async_runtime::block_on(async {
-                *tts_state.settings.lock().await = tts_settings;
-            });
+            tts_state.set_settings(app.handle(), tts_settings);
 
             // 3. Зарегистрировать ConfigState
             app.manage(ConfigState {
@@ -777,11 +782,10 @@ pub fn run() {
             // 5. Запустить OBS Overlay HTTP-сервер
             let (chat_tx, _) = tokio::sync::broadcast::channel(256);
             let (settings_tx, _) = tokio::sync::broadcast::channel(16);
-            let (command_tx, _) = tokio::sync::broadcast::channel(16);
             let overlay_state = overlay::OverlayState {
                 chat_tx,
                 settings_tx,
-                command_tx,
+                command_tx: Default::default(),
                 config_state: Arc::new(Mutex::new(settings.clone())),
                 badge_map: Arc::new(Mutex::new(Default::default())),
                 shutdown_tx: Arc::new(Mutex::new(None)),
@@ -811,7 +815,7 @@ pub fn run() {
                 if !close_to_tray {
                     // Пользователь выбрал полный выход — чистим overlay и выходим
                     if let Some(overlay) = app.try_state::<overlay::OverlayState>() {
-                        let _ = overlay.command_tx.send("clear".to_string());
+                        overlay.command_tx.send("clear".to_string());
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     app.exit(0);

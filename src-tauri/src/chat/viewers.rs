@@ -35,7 +35,7 @@ fn is_enabled(app_handle: &tauri::AppHandle) -> bool {
 }
 
 /// Отправить число зрителей во frontend и OBS overlay.
-fn emit_viewers(app_handle: &tauri::AppHandle, platform: &str, viewers: Option<u64>) {
+pub(crate) fn emit_viewers(app_handle: &tauri::AppHandle, platform: &str, viewers: Option<u64>) {
     info!("Viewer count: {} = {:?}", platform, viewers);
     let _ = app_handle.emit(
         "viewer-count",
@@ -47,7 +47,7 @@ fn emit_viewers(app_handle: &tauri::AppHandle, platform: &str, viewers: Option<u
     // В overlay через SSE command-канал: viewers:<platform>:<число|null>
     if let Some(overlay) = app_handle.try_state::<crate::overlay::OverlayState>() {
         let value = viewers.map_or("null".to_string(), |v| v.to_string());
-        let _ = overlay.command_tx.send(format!("viewers:{}:{}", platform, value));
+        overlay.command_tx.send(format!("viewers:{}:{}", platform, value));
     }
 }
 

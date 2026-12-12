@@ -16,9 +16,21 @@ Lightweight stream chat overlay for **Twitch** and **Kick** — both chats in on
 - **Twitch OAuth** — badges and emotes via Helix API
 - **System events** — subs, raids, gifts, highlighted messages
 - **Moderation sync** — message deletion, bans, per-platform chat clear (app + overlay)
-- **Auto-reconnect** — exponential backoff on connection loss
+- **Auto-reconnect** — checks idle connections and retries network failures with delays capped at 30 seconds
 - **Localization** — Russian and English UI
 - **Secure** — Windows Credential Manager for token storage, CSP, CSRF protection
+
+## Speech controls
+
+- **Skip** cancels the phrase currently being prepared or played. Pressing it during a pause leaves the next phrase alone.
+- **Stop all** stops speech on both platforms and clears the queue and skip counter. New messages can still play. Turn off TTS in Settings or the tray to keep it silent.
+- **Clear chat** in the title bar clears the app and OBS history. It leaves speech running.
+
+When Twitch or Kick reports a deletion, Omnichat cancels speech for that message and hides quotes of it. Bans and timeouts cancel that viewer's speech in the affected channel.
+
+## Diagnostics
+
+Warnings and errors go to `%LOCALAPPDATA%\com.omnichat.app\logs\omnichat.log`. The two most recent files are limited to 512 KiB each. Entries contain the UTC time, version, module, source line and error category. The files exclude messages, usernames, URLs and tokens.
 
 ## Download
 
@@ -49,6 +61,8 @@ npm install
 npm run tauri dev      # Dev mode (hot reload)
 npm run tauri build    # Build installer
 ```
+
+Use Node.js 24 for the frontend tests. Run `npm run test:security` and `npm run test:chat`, then `cargo test --manifest-path src-tauri/Cargo.toml --lib --locked` for Rust tests without playback or live chat connections.
 
 ## Tech Stack
 

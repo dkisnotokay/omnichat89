@@ -65,7 +65,7 @@
     bind:this={chatContainer}
     onscroll={handleScroll}
   >
-    {#each $messages as msg (msg.id)}
+    {#each $messages as msg (msg.platform + ":" + msg.id)}
       <ChatMessageComponent
         {msg}
         showTimestamp={$settings.showTimestamp}

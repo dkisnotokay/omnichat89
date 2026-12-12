@@ -487,7 +487,7 @@
       </div>
 
       <div class="setting-row">
-        <label class="setting-label">{t.overlayUrl}</label>
+        <span class="setting-label">{t.overlayUrl}</span>
         <div class="overlay-url-row">
           <code class="overlay-url">{maskedOverlayUrl}</code>
           <button class="copy-btn" onclick={copyOverlayUrl}>
@@ -1206,6 +1206,7 @@
     width: 100px;
     text-align: center;
     -moz-appearance: textfield;
+    appearance: textfield;
   }
 
   .port-input::-webkit-inner-spin-button,

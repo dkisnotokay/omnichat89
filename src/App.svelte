@@ -22,11 +22,11 @@
     twitchAsyncError,
     kickStatus,
     kickChannel,
+    kickAsyncError,
     twitchMessageCount,
     kickMessageCount,
     twitchViewers,
     kickViewers,
-    messages,
     clearAllMessages,
     initChatListeners,
     connectTwitch,
@@ -62,6 +62,7 @@
 
   /** Флаг: автоподключение Twitch уже было выполнено */
   let autoConnected = $state(false);
+  let chatReady = $state(false);
 
   /** Флаг: идёт процесс выхода (отключение + очистка) */
   let loggingOut = $state(false);
@@ -82,20 +83,26 @@
   let twitchErrorTimer: ReturnType<typeof setTimeout> | null = null;
   let kickErrorTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** Флаг: очередь TTS только что очищена (фидбек на кнопке) */
-  let ttsClearedFlash = $state(false);
-  let ttsClearedTimer: ReturnType<typeof setTimeout> | null = null;
+  let ttsFeedback = $state<"stopped" | "error" | "">("");
+  const stopped = $derived(ttsFeedback === "stopped" && !$ttsStatus.is_speaking && $ttsStatus.queue_size === 0);
+  let ttsFeedbackTimer: ReturnType<typeof setTimeout> | undefined;
+  let ttsCommand = 0;
 
-  /** Очистить очередь TTS с визуальным подтверждением */
-  async function handleTtsClear() {
+  /** Подтверждение после выполнения команды не блокирует повторные нажатия. */
+  async function handleTtsCommand(stopAll: boolean) {
+    const id = ++ttsCommand;
+    clearTimeout(ttsFeedbackTimer);
+    ttsFeedback = "";
     try {
-      await ttsClearQueue();
-      ttsClearedFlash = true;
-      if (ttsClearedTimer) clearTimeout(ttsClearedTimer);
-      ttsClearedTimer = setTimeout(() => { ttsClearedFlash = false; }, 1500);
-    } catch (e) {
-      console.error("Failed to clear TTS queue:", e);
+      if (stopAll) await ttsClearQueue();
+      else await ttsSkip();
+      if (id !== ttsCommand || !stopAll) return;
+      ttsFeedback = "stopped";
+    } catch {
+      if (id !== ttsCommand) return;
+      ttsFeedback = "error";
     }
+    ttsFeedbackTimer = setTimeout(() => { ttsFeedback = ""; }, ttsFeedback === "error" ? 4000 : 1500);
   }
 
   /** Показать ошибку Twitch на 4 секунды */
@@ -127,36 +134,37 @@
     if (isSettingsView) {
       initSettingsSync();
     } else {
-      initChatListeners();
       initBadgeListener();
-      initTtsListeners();
       initOverlayStatusListener();
       initUpdaterCheck();
 
-      // Загружаем настройки, затем сразу подключаемся к сохранённым каналам
-      initSettingsSync().then(() => {
+      // Подписки должны быть готовы до первой попытки, включая сохранённые каналы.
+      Promise.all([initChatListeners(), initTtsListeners(), initSettingsSync()]).then(async () => {
+        chatReady = true;
         // Kick: подключаемся сразу (не зависит от auth)
         if ($settings.lastKickChannel) {
           kickInput = $settings.lastKickChannel;
           const { slug } = parseChannelInput($settings.lastKickChannel, "kick.com", "Kick");
           if (slug) connectKick(slug);
         }
-        // Twitch: показываем сохранённый URL и статус ожидания
-        if ($settings.lastTwitchChannel) {
-          twitchInput = $settings.lastTwitchChannel;
-          twitchPendingAuth = true;
-        }
-      });
-
-      // Auth: инициализируем параллельно, авто-подключение OAuth Twitch через $effect (authReady)
-      // Если нет OAuth — подключаемся к сохранённому каналу после проверки токена
-      initAuth().then(() => {
+        // Twitch подключаем после проверки авторизации.
+        twitchInput = $settings.lastTwitchChannel;
+        twitchPendingAuth = true;
+        await initAuth();
         twitchPendingAuth = false;
         if (!$auth.userInfo && $settings.lastTwitchChannel) {
           const { slug } = parseChannelInput($settings.lastTwitchChannel, "twitch.tv", "Twitch");
           if (slug) connectTwitch(slug);
         }
       });
+    }
+  });
+
+  $effect(() => {
+    const err = $kickAsyncError;
+    if (err) {
+      showKickError(err);
+      kickAsyncError.set("");
     }
   });
 
@@ -255,17 +263,18 @@
   async function handleTwitchConnect() {
     twitchError = "";
 
-    if ($twitchStatus === "connected") {
+    if ($twitchStatus !== "disconnected") {
+      const wasConnected = $twitchStatus === "connected";
       loggingOut = true;
       try {
         await disconnectTwitch();
         settings.update(s => ({ ...s, lastTwitchChannel: "" }));
-        if ($kickStatus !== "connected") {
+        if ($kickStatus === "disconnected") {
           clearAllMessages();
         }
         twitchInput = "";
-        // Если был залогинен через OAuth — тоже выходим
-        if ($auth.userInfo) {
+        // Отмена новой попытки не должна отзывать авторизацию Twitch.
+        if (wasConnected && $auth.userInfo) {
           autoConnected = false;
           await logoutTwitch();
         }
@@ -306,7 +315,7 @@
     try {
       await disconnectTwitch();
       settings.update(s => ({ ...s, lastTwitchChannel: "" }));
-      if ($kickStatus !== "connected") {
+      if ($kickStatus === "disconnected") {
         clearAllMessages();
       }
       autoConnected = false;
@@ -336,12 +345,12 @@
   async function handleKickConnect() {
     kickError = "";
 
-    if ($kickStatus === "connected") {
+    if ($kickStatus !== "disconnected") {
       kickDisconnecting = true;
       try {
         await disconnectKick();
         settings.update(s => ({ ...s, lastKickChannel: "" }));
-        if ($twitchStatus !== "connected") {
+        if ($twitchStatus === "disconnected") {
           clearAllMessages();
         }
         kickInput = "";
@@ -420,10 +429,19 @@
       </div>
 
     <!-- Twitch: идёт подключение или ожидание авторизации -->
-    {:else if $twitchStatus === "connecting" || twitchPendingAuth}
+    {:else if !chatReady || twitchPendingAuth}
       <div class="connect-bar">
         <img class="platform-badge-icon" src={twitchIcon} alt="Twitch" />
-        <span class="status-text busy">{t.connectingTo} {twitchInput}...</span>
+        <span class="status-text busy">{t.connecting}</span>
+      </div>
+    {:else if $twitchStatus === "connecting" || $twitchStatus === "reconnecting"}
+      <div class="connect-bar">
+        <img class="platform-badge-icon" src={twitchIcon} alt="Twitch" />
+        <span class="status-text busy" role="status">
+          {$twitchStatus === "reconnecting" ? t.reconnectingTo : t.connectingTo} #{$twitchChannel}…
+        </span>
+        <button class="connect-btn connected" title={t.cancelConnection} aria-label={t.cancelConnection}
+          onclick={handleTwitchConnect}>✕</button>
       </div>
 
     <!-- Twitch: ввод канала / подключён -->
@@ -459,10 +477,14 @@
         <div class="status-bar">
           <button
             class="auth-btn login"
-            onclick={handleLogin}
-            disabled={!!$auth.userInfo || $twitchStatus === "connected"}
+            onclick={$auth.userInfo ? handleLogout : handleLogin}
+            disabled={$twitchStatus === "connected"}
           >
-            {$auth.userInfo ? $auth.userInfo.display_name : t.loginTwitch}
+            {#if $auth.userInfo}
+              {$auth.userInfo.display_name}{#if $twitchStatus === "disconnected"} · {t.logout}{/if}
+            {:else}
+              {t.loginTwitch}
+            {/if}
           </button>
 
           {#if $twitchStatus === "connected"}
@@ -490,10 +512,19 @@
       </div>
 
     <!-- Kick: идёт подключение -->
-    {:else if $kickStatus === "connecting"}
+    {:else if !chatReady}
       <div class="connect-bar">
         <img class="platform-badge-icon" src={kickIcon} alt="Kick" />
-        <span class="status-text busy">{t.connectingTo} #{kickInput}...</span>
+        <span class="status-text busy">{t.connecting}</span>
+      </div>
+    {:else if $kickStatus === "connecting" || $kickStatus === "reconnecting"}
+      <div class="connect-bar">
+        <img class="platform-badge-icon" src={kickIcon} alt="Kick" />
+        <span class="status-text busy" role="status">
+          {$kickStatus === "reconnecting" ? t.reconnectingTo : t.connectingTo} #{$kickChannel}…
+        </span>
+        <button class="connect-btn connected" title={t.cancelConnection} aria-label={t.cancelConnection}
+          onclick={handleKickConnect}>✕</button>
       </div>
 
     <!-- Kick: ввод канала / подключён -->
@@ -559,17 +590,21 @@
           <span class="tts-skipped" title={t.ttsSkippedHint}>{t.ttsSkipped}: {$ttsStatus.skipped}</span>
         {/if}
         <div class="tts-buttons">
-          <button class="tts-btn" onclick={() => ttsSkip()}>{t.ttsSkip}</button>
+          <button class="tts-btn" title={t.ttsSkipHint} onclick={() => handleTtsCommand(false)}>{t.ttsSkip}</button>
           <button
             class="tts-btn"
-            class:cleared={ttsClearedFlash}
-            disabled={ttsClearedFlash}
-            onclick={handleTtsClear}
+            class:cleared={stopped}
+            title={t.ttsClearHint}
+            aria-label={t.ttsClear}
+            onclick={() => handleTtsCommand(true)}
           >
-            {ttsClearedFlash ? t.ttsCleared : t.ttsClear}
+            {stopped ? t.ttsCleared : t.ttsClear}
           </button>
         </div>
       </div>
+      {#if ttsFeedback === "error"}
+        <div class="error-bar" role="alert">{t.ttsCommandError}</div>
+      {/if}
     {/if}
 
     <ChatView />
@@ -657,11 +692,6 @@
     cursor: not-allowed;
   }
 
-  .channel-name {
-    font-size: 0.8rem;
-    color: var(--text-color, #e0e0e0);
-  }
-
   .status-bar {
     display: flex;
     align-items: center;
@@ -697,6 +727,10 @@
   }
 
   .status-text.busy {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: 0.85rem;
     color: var(--text-muted, #888);
     animation: pulse 1s ease-in-out infinite;
@@ -708,12 +742,6 @@
   }
 
   /* --- Auth --- */
-  .auth-user {
-    font-weight: 600;
-    color: #9146ff;
-    font-size: 0.75rem;
-  }
-
   .auth-btn {
     border: none;
     border-radius: 4px;
@@ -735,11 +763,6 @@
   .auth-btn.login {
     background: #9146ff;
     color: white;
-  }
-
-  .auth-btn.logout {
-    background: rgba(255, 255, 255, 0.1);
-    color: var(--text-muted, #888);
   }
 
   .status-separator {
@@ -853,6 +876,7 @@
   /* --- TTS Bar --- */
   .tts-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     padding: 5px 12px;
@@ -910,6 +934,5 @@
   .tts-btn.cleared {
     background: rgba(46, 204, 113, 0.2);
     color: #2ecc71;
-    cursor: default;
   }
 </style>

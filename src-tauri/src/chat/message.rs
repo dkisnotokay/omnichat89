@@ -74,6 +74,12 @@ pub struct ChatMessage {
     pub reply_to: Option<String>,
     /// Текст исходного сообщения, на которое отвечают
     pub reply_text: Option<String>,
+    /// Идентификатор исходного сообщения для удаления цитаты при модерации.
+    #[serde(default)]
+    pub reply_id: Option<String>,
+    /// Логин автора цитаты в нижнем регистре (для бана или таймаута).
+    #[serde(default)]
+    pub reply_username: Option<String>,
     /// Тип системного события (None для обычных сообщений).
     /// Значения: "sub", "resub", "subgift", "submysterygift", "raid",
     ///           "highlighted", "announcement", "viewermilestone"
@@ -81,4 +87,46 @@ pub struct ChatMessage {
     /// Системный текст события (например "Username подписался на канал!").
     /// Отображается отдельно от пользовательского сообщения.
     pub system_message: Option<String>,
+}
+
+/// Одно событие модерации для озвучки, чата и оверлея.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Moderation {
+    Message(String),
+    User(String),
+    Channel,
+}
+
+impl Moderation {
+    /// Останавливаем озвучку до отправки событий в интерфейс.
+    pub(super) fn apply(self, app: &tauri::AppHandle, platform: &str, channel: &str) {
+        use tauri::{Emitter, Manager};
+
+        let command = match self {
+            Self::Message(id) => {
+                crate::tts::cancel_message(app, platform, channel, &id);
+                let _ = app.emit(
+                    "chat-msg-deleted",
+                    serde_json::json!({ "platform": platform, "id": id }),
+                );
+                format!("delete:{platform}:{id}")
+            }
+            Self::User(username) => {
+                crate::tts::cancel_user(app, platform, channel, &username);
+                let _ = app.emit(
+                    "chat-user-cleared",
+                    serde_json::json!({ "platform": platform, "username": username }),
+                );
+                format!("clear_user:{platform}:{username}")
+            }
+            Self::Channel => {
+                crate::tts::cancel_channel(app, platform, channel);
+                let _ = app.emit("chat-cleared", platform);
+                format!("clear:{platform}")
+            }
+        };
+        if let Some(overlay) = app.try_state::<crate::overlay::OverlayState>() {
+            overlay.command_tx.send(command);
+        }
+    }
 }

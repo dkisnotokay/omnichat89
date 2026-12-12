@@ -179,14 +179,14 @@
   class:msg-fading={fading}
 >
   <!-- Баннер системного события (sub, raid, gift) -->
-  {#if isSystemEvent && msg.system_message}
+  {#if !msg.deleted && isSystemEvent && msg.system_message}
     <div class="system-banner">
       {msg.system_message}
     </div>
   {/if}
 
   <!-- Ответ на сообщение (reply / цитата) -->
-  {#if msg.reply_to && msg.reply_text}
+  {#if !msg.deleted && msg.reply_to && msg.reply_text}
     <div class="reply-quote">
       <span class="reply-arrow">↩</span>
       <span class="reply-author">{msg.reply_to}</span>:

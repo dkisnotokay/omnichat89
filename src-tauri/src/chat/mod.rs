@@ -15,6 +15,77 @@ pub mod twitch;
 pub mod viewers;
 
 use std::sync::OnceLock;
+use std::time::Duration;
+
+use futures_util::{Sink, SinkExt};
+use tokio::time::{timeout, Instant};
+use tokio_tungstenite::tungstenite::Message;
+
+// Ограничиваем и отправку: при потере сети запись PING/PONG тоже может зависнуть.
+async fn send_frame<W: Sink<Message> + Unpin>(write: &mut W, msg: Message) -> bool {
+    matches!(
+        timeout(Duration::from_secs(10), write.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Проверяет связь даже на каналах без сообщений. Любой входящий кадр,
+/// в том числе WebSocket Ping/Pong или служебное сообщение, подтверждает связь.
+struct Heartbeat {
+    idle: Duration,
+    deadline: Instant,
+    awaiting_reply: bool,
+}
+
+impl Heartbeat {
+    fn new(idle: Duration) -> Self {
+        Self {
+            idle,
+            deadline: Instant::now() + idle,
+            awaiting_reply: false,
+        }
+    }
+
+    fn received(&mut self) {
+        self.deadline = Instant::now() + self.idle;
+        self.awaiting_reply = false;
+    }
+
+    async fn alive<W: Sink<Message> + Unpin>(&mut self, write: &mut W) -> bool {
+        if Instant::now() < self.deadline {
+            return true;
+        }
+        if self.awaiting_reply || !send_frame(write, Message::Ping(Default::default())).await {
+            return false;
+        }
+        self.awaiting_reply = true;
+        self.deadline = Instant::now() + Duration::from_secs(30);
+        true
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pings_before_disconnect_and_resets_on_any_incoming_frame() {
+        let mut heartbeat = Heartbeat::new(Duration::from_secs(90));
+        let mut sink = futures_util::sink::drain();
+        assert!(heartbeat.alive(&mut sink).await);
+        assert!(!heartbeat.awaiting_reply);
+        heartbeat.deadline = Instant::now();
+        assert!(heartbeat.alive(&mut sink).await);
+        assert!(heartbeat.awaiting_reply);
+        heartbeat.received();
+        assert!(!heartbeat.awaiting_reply);
+        assert!(heartbeat.deadline > Instant::now());
+        heartbeat.deadline = Instant::now();
+        assert!(heartbeat.alive(&mut sink).await);
+        heartbeat.deadline = Instant::now();
+        assert!(!heartbeat.alive(&mut sink).await);
+    }
+}
 
 /// Выбирает русскую форму слова по числу.
 ///

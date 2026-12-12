@@ -8,9 +8,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use log::{error, info, warn};
 use serde::Deserialize;
 use tauri::Emitter;
@@ -18,7 +18,8 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::message::{Badge, ChatMessage, EmoteRef, Platform};
+use super::message::{Badge, ChatMessage, EmoteRef, Moderation, Platform};
+use super::{send_frame, Heartbeat};
 use tauri::Manager;
 
 /// Запасной Pusher app key Kick — если `/v1/realtime/...` недоступен.
@@ -110,7 +111,6 @@ struct PusherMessage {
     #[serde(default)]
     data: serde_json::Value,
     #[serde(default)]
-    #[allow(dead_code)]
     channel: Option<String>,
 }
 
@@ -137,12 +137,14 @@ struct KickReplyMetadata {
 /// Автор оригинального сообщения (на которое отвечают).
 #[derive(Debug, Deserialize)]
 struct KickOriginalSender {
+    slug: Option<String>,
     username: Option<String>,
 }
 
 /// Оригинальное сообщение (на которое отвечают).
 #[derive(Debug, Deserialize)]
 struct KickOriginalMessage {
+    id: Option<serde_json::Value>,
     content: Option<String>,
 }
 
@@ -259,12 +261,14 @@ pub async fn fetch_chatroom_id(slug: &str) -> Result<(u64, Option<u64>), String>
     let slug_lower = slug.to_lowercase();
     if slug_lower.is_empty()
         || slug_lower.len() > 50
-        || !slug_lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        || !slug_lower
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
         return Err(format!("Невалидное имя канала Kick: '{}'", slug));
     }
 
-    info!("Kick: получение chatroom_id для канала '{}'", slug);
+    info!("Kick: запрос идентификатора чата");
 
     // Клиент с cookie jar + rustls (другой TLS fingerprint для обхода Cloudflare)
     let client = reqwest::Client::builder()
@@ -279,7 +283,10 @@ pub async fn fetch_chatroom_id(slug: &str) -> Result<(u64, Option<u64>), String>
     info!("Kick: получение cookies от kick.com...");
     let _ = client
         .get("https://kick.com/")
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
         .header("Accept-Language", "en-US,en;q=0.9")
         .header("Sec-Fetch-Dest", "document")
         .header("Sec-Fetch-Mode", "navigate")
@@ -289,39 +296,31 @@ pub async fn fetch_chatroom_id(slug: &str) -> Result<(u64, Option<u64>), String>
 
     // Шаг 2: Пробуем API v2 с cookies
     let api_url = format!("https://kick.com/api/v2/channels/{}", slug);
-    info!("Kick API v2 запрос: {}", api_url);
+    info!("Kick: запрос API v2");
 
     match try_kick_api(&client, &api_url, slug).await {
         Ok(id) => return Ok(id),
-        Err(e) => {
-            warn!("Kick API v2 не удался: {}", e);
-        }
+        Err(_) => warn!("Kick: ошибка запроса API v2"),
     }
 
     // Шаг 3: Пробуем API v1
     let api_v1_url = format!("https://kick.com/api/v1/channels/{}", slug);
-    info!("Kick API v1 запрос: {}", api_v1_url);
+    info!("Kick: запрос API v1");
 
     match try_kick_api(&client, &api_v1_url, slug).await {
         Ok(id) => return Ok(id),
-        Err(e) => {
-            warn!("Kick API v1 не удался: {}", e);
-        }
+        Err(_) => warn!("Kick: ошибка запроса API v1"),
     }
 
     // Шаг 4: Fallback — парсим HTML страницы канала
-    info!("Kick: fallback — парсинг HTML страницы канала '{}'", slug);
+    info!("Kick: получение идентификатора из HTML");
     match try_kick_html(&client, slug).await {
-        Ok(id) => return Ok(id),
+        Ok(id) => Ok(id),
         Err(e) => {
-            warn!("Kick HTML fallback не удался: {}", e);
+            warn!("Kick: не удалось получить идентификатор чата");
+            Err(e)
         }
     }
-
-    Err(format!(
-        "Канал '{}' не найден на Kick",
-        slug
-    ))
 }
 
 /// Пробует получить (chatroom_id, channel_id) через Kick API.
@@ -349,9 +348,9 @@ async fn try_kick_api(
         })?;
 
     let status = response.status();
-    info!("Kick API ответ: {} для '{}'", status, slug);
+    info!("Kick API: HTTP {}", status);
 
-    if status.as_u16() == 404 || status.as_u16() == 403 {
+    if status.as_u16() == 404 {
         return Err(format!("Канал '{}' не найден на Kick", slug));
     }
 
@@ -364,22 +363,16 @@ async fn try_kick_api(
         .await
         .map_err(|e| format!("Ошибка чтения: {}", e))?;
 
-    let channel: KickChannelResponse = serde_json::from_str(&body_text)
-        .map_err(|e| format!("Ошибка парсинга: {}", e))?;
+    let channel: KickChannelResponse =
+        serde_json::from_str(&body_text).map_err(|e| format!("Ошибка парсинга: {}", e))?;
 
-    info!(
-        "Kick chatroom_id для '{}': {} (channel_id: {:?}, через API)",
-        slug, channel.chatroom.id, channel.id
-    );
+    info!("Kick: идентификатор чата получен из API");
     Ok((channel.chatroom.id, channel.id))
 }
 
 /// Fallback: извлекает chatroom_id из HTML страницы канала.
 /// Ищет паттерн "chatroom":{"id":NNN в HTML/JS коде страницы.
-async fn try_kick_html(
-    client: &reqwest::Client,
-    slug: &str,
-) -> Result<(u64, Option<u64>), String> {
+async fn try_kick_html(client: &reqwest::Client, slug: &str) -> Result<(u64, Option<u64>), String> {
     let page_url = format!("https://kick.com/{}", slug);
 
     let response = client
@@ -393,6 +386,9 @@ async fn try_kick_html(
         .await
         .map_err(|e| format!("Ошибка загрузки страницы: {}", e))?;
 
+    if response.status().as_u16() == 404 {
+        return Err(format!("Канал '{}' не найден на Kick", slug));
+    }
     if !response.status().is_success() {
         return Err(format!("HTTP {} для страницы канала", response.status()));
     }
@@ -427,17 +423,14 @@ async fn try_kick_html(
             let num_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(id) = num_str.parse::<u64>() {
                 if id > 0 {
-                    info!(
-                        "Kick chatroom_id для '{}': {} (из HTML, без channel_id)",
-                        slug, id
-                    );
+                    info!("Kick: идентификатор чата получен из HTML");
                     return Ok((id, None));
                 }
             }
         }
     }
 
-    Err("chatroom_id не найден в HTML".to_string())
+    Err("Kick не вернул идентификатор чата".to_string())
 }
 
 /// Собирает URL Pusher WebSocket из app key и кластера.
@@ -452,13 +445,15 @@ fn pusher_ws_url(app_key: &str, cluster: &str) -> String {
 /// Значения подставляются в URL, поэтому пропускаем только [a-z0-9-].
 fn parse_pusher_credentials(body: &str) -> Option<(String, String)> {
     let resp: KickRealtimeResponse = serde_json::from_str(body).ok()?;
-    let conn = resp.data.connections.into_iter().find(|c| c.provider == "pusher")?;
+    let conn = resp
+        .data
+        .connections
+        .into_iter()
+        .find(|c| c.provider == "pusher")?;
     let key = conn.credentials.get("app_key")?.as_str()?;
     let cluster = conn.credentials.get("cluster")?.as_str()?;
     let safe = |s: &str, max: usize| {
-        !s.is_empty()
-            && s.len() <= max
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        !s.is_empty() && s.len() <= max && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     };
     if !safe(key, 64) || !safe(cluster, 32) {
         return None;
@@ -493,8 +488,8 @@ pub async fn resolve_pusher_url(channel_id: Option<u64>) -> String {
         .build()
     {
         Ok(c) => c,
-        Err(e) => {
-            warn!("Kick realtime: ошибка создания HTTP клиента: {}", e);
+        Err(_) => {
+            warn!("Kick realtime: ошибка создания HTTP клиента");
             return fallback;
         }
     };
@@ -509,8 +504,8 @@ pub async fn resolve_pusher_url(channel_id: Option<u64>) -> String {
         .await
     {
         Ok(r) => r,
-        Err(e) => {
-            warn!("Kick realtime: запрос не удался: {} — запасной ключ", e);
+        Err(_) => {
+            warn!("Kick realtime: запрос не удался, используется запасной ключ");
             return fallback;
         }
     };
@@ -524,14 +519,11 @@ pub async fn resolve_pusher_url(channel_id: Option<u64>) -> String {
 
     match parse_pusher_credentials(&text) {
         Some((key, cluster)) => {
-            info!("Kick realtime: Pusher key={} cluster={}", key, cluster);
+            info!("Kick realtime: получены параметры Pusher");
             pusher_ws_url(&key, &cluster)
         }
         None => {
-            warn!(
-                "Kick realtime: в ответе нет Pusher — запасной ключ. Ответ: {}",
-                text.chars().take(300).collect::<String>()
-            );
+            warn!("Kick realtime: в ответе нет Pusher, используется запасной ключ");
             fallback
         }
     }
@@ -558,174 +550,134 @@ pub async fn connect_and_listen(
     should_stop.store(false, Ordering::Relaxed);
 
     let channel_lower = channel.to_lowercase();
-    info!(
-        "Подключение к Kick каналу: {} (chatroom_id: {})",
-        channel_lower, chatroom_id
-    );
-
-    // Подключаемся к Pusher WebSocket (ключ спрашиваем у Kick — он его меняет)
+    info!("Подключение к Kick Pusher");
     let pusher_url = resolve_pusher_url(channel_id).await;
-    let ws_stream = match connect_async(pusher_url.as_str()).await {
-        Ok((stream, _)) => {
-            info!("WebSocket подключен к Kick Pusher");
-            stream
-        }
-        Err(e) => {
-            error!("Ошибка подключения к Kick Pusher: {}", e);
-            let _ = app_handle.emit(
-                "kick-chat-error",
-                format!("Ошибка подключения: {}", e),
-            );
-            return;
-        }
-    };
-
+    let ws_stream =
+        match tokio::time::timeout(Duration::from_secs(15), connect_async(pusher_url.as_str()))
+            .await
+        {
+            Ok(Ok((stream, _))) => stream,
+            Ok(Err(_)) => {
+                error!("Ошибка подключения к Kick Pusher");
+                let _ = app_handle.emit("kick-chat-error", "Ошибка подключения к Kick Pusher");
+                return;
+            }
+            Err(_) => {
+                warn!("Таймаут подключения к Kick Pusher");
+                let _ = app_handle.emit("kick-chat-error", "Таймаут подключения к Kick");
+                return;
+            }
+        };
     let (mut write, mut read) = ws_stream.split();
 
-    // Ждём connection_established от Pusher
-    let timeout = tokio::time::sleep(std::time::Duration::from_secs(10));
-    tokio::pin!(timeout);
+    let room = format!("chatrooms.{chatroom_id}.v2");
+    let mut stage = PusherStage::Connecting;
+    let handshake = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(handshake);
+    let mut heartbeat = Heartbeat::new(Duration::from_secs(90));
 
-    let connected = loop {
+    'listen: loop {
+        if should_stop.load(Ordering::Relaxed) {
+            break;
+        }
         tokio::select! {
+            _ = &mut handshake, if stage != PusherStage::Connected => {
+                warn!("Kick Pusher: таймаут ожидания подтверждения {:?}", stage);
+                let reason = if stage == PusherStage::Subscribing {
+                    "Kick не подтвердил подписку на чат"
+                } else {
+                    "Таймаут подключения к Kick"
+                };
+                let _ = app_handle.emit("kick-chat-error", reason);
+                return;
+            }
             msg = read.next() => {
-                match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        if let Ok(pusher_msg) = serde_json::from_str::<PusherMessage>(&text) {
-                            if pusher_msg.event == "pusher:connection_established" {
-                                info!("Kick Pusher: connection_established");
-                                break true;
-                            }
-                            // Например 4001 «App key not in this cluster» — без этого
-                            // пользователь через 10 с увидел бы безликий «таймаут»
-                            if pusher_msg.event == "pusher:error" {
-                                error!("Kick Pusher ошибка: {}", text);
-                                let reason = pusher_msg.data.get("message")
-                                    .and_then(|m| m.as_str())
-                                    .unwrap_or("неизвестная ошибка");
-                                let _ = app_handle.emit("kick-chat-error", format!("Kick Pusher: {}", reason));
-                                return;
-                            }
+                heartbeat.received();
+                let text = match msg {
+                    Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        warn!("Обрыв соединения с Kick Pusher");
+                        break;
+                    }
+                    _ => continue,
+                };
+                let Ok(msg) = serde_json::from_str::<PusherMessage>(&text) else { continue };
+                match msg.event.as_str() {
+                    "pusher:ping" => {
+                        let pong = serde_json::json!({"event": "pusher:pong", "data": {}});
+                        if !send_frame(&mut write, Message::Text(pong.to_string().into())).await {
+                            warn!("Kick Pusher: обрыв при отправке pong");
+                            break;
                         }
                     }
-                    Some(Err(e)) => {
-                        error!("Ошибка чтения Pusher WebSocket: {}", e);
-                        let _ = app_handle.emit("kick-chat-error", format!("Ошибка WebSocket: {}", e));
+                    "pusher:error" | "pusher:subscription_error" | "pusher_internal:subscription_error" => {
+                        if msg.channel.as_deref().is_some_and(|c| c != room) {
+                            warn!("Kick: ошибка подписки на дополнительный канал");
+                            continue;
+                        }
+                        warn!("Kick Pusher отклонил подключение к чату");
+                        if stage == PusherStage::Connected {
+                            break;
+                        }
+                        let reason = msg.data.get("message").and_then(|v| v.as_str())
+                            .unwrap_or("не удалось подключиться к чату");
+                        let _ = app_handle.emit("kick-chat-error", format!("Kick Pusher: {reason}"));
                         return;
                     }
-                    None => {
-                        error!("Kick Pusher WebSocket поток завершился до connection_established");
-                        let _ = app_handle.emit("kick-chat-error", "Соединение прервано");
-                        return;
+                    "pusher:connection_established" if stage == PusherStage::Connecting => {
+                        // Отдельные каналы модерации и подарков не подтверждают вход в основной чат.
+                        let mut topics = vec![room.clone(), format!("chatrooms.{chatroom_id}")];
+                        if let Some(cid) = channel_id {
+                            topics.push(format!("channel_{cid}"));
+                        }
+                        for topic in topics {
+                            let sub = serde_json::json!({
+                                "event": "pusher:subscribe", "data": { "channel": topic }
+                            });
+                            if !send_frame(&mut write, Message::Text(sub.to_string().into())).await {
+                                warn!("Kick Pusher: обрыв при отправке подписки");
+                                break 'listen;
+                            }
+                        }
+                        stage = PusherStage::Subscribing;
+                        handshake.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(10));
+                    }
+                    _ if stage == PusherStage::Subscribing && confirms_subscription(&msg, &room) => {
+                        stage = PusherStage::Connected;
+                        let _ = app_handle.emit("kick-chat-connected", &channel_lower);
+                    }
+                    _ if stage == PusherStage::Connected => {
+                        handle_pusher_message(msg, &channel_lower, &app_handle);
                     }
                     _ => {}
                 }
             }
-            _ = &mut timeout => {
-                error!("Таймаут ожидания connection_established от Kick Pusher");
-                let _ = app_handle.emit("kick-chat-error", "Таймаут подключения к Kick");
-                break false;
-            }
-        }
-    };
-
-    if !connected {
-        return;
-    }
-
-    // Подписываемся на канал чата
-    let subscribe_msg = serde_json::json!({
-        "event": "pusher:subscribe",
-        "data": {
-            "channel": format!("chatrooms.{}.v2", chatroom_id)
-        }
-    });
-
-    if let Err(e) = write
-        .send(Message::Text(subscribe_msg.to_string().into()))
-        .await
-    {
-        error!("Ошибка отправки subscribe: {}", e);
-        let _ = app_handle.emit("kick-chat-error", format!("Ошибка подписки: {}", e));
-        return;
-    }
-
-    info!("Kick: подписались на chatrooms.{}.v2", chatroom_id);
-
-    // Подписываемся на канал без .v2 (модерационные события могут приходить сюда)
-    let subscribe_msg2 = serde_json::json!({
-        "event": "pusher:subscribe",
-        "data": {
-            "channel": format!("chatrooms.{}", chatroom_id)
-        }
-    });
-
-    if let Err(e) = write
-        .send(Message::Text(subscribe_msg2.to_string().into()))
-        .await
-    {
-        warn!("Kick: ошибка подписки на chatrooms.{}: {}", chatroom_id, e);
-    } else {
-        info!("Kick: подписались на chatrooms.{}", chatroom_id);
-    }
-
-    // Канал вещателя: сюда приходят Kicks-подарки (KicksGifted) и
-    // прогресс целей канала — в chatrooms.* этих событий нет.
-    if let Some(cid) = channel_id {
-        let subscribe_channel = serde_json::json!({
-            "event": "pusher:subscribe",
-            "data": { "channel": format!("channel_{}", cid) }
-        });
-        if let Err(e) = write
-            .send(Message::Text(subscribe_channel.to_string().into()))
-            .await
-        {
-            warn!("Kick: ошибка подписки на channel_{}: {}", cid, e);
-        } else {
-            info!("Kick: подписались на channel_{} (Kicks-подарки)", cid);
-        }
-    }
-
-    // Уведомляем frontend о подключении
-    let _ = app_handle.emit("kick-chat-connected", &channel_lower);
-
-    // Основной цикл чтения сообщений
-    loop {
-        // Проверяем флаг остановки (AtomicBool — без блокировки)
-        if should_stop.load(Ordering::Relaxed) {
-            info!("Остановка чтения Kick чата по запросу");
-            break;
-        }
-
-        tokio::select! {
-            msg = read.next() => {
-                match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        handle_pusher_message(&text, &channel_lower, &app_handle, &mut write).await;
-                    }
-                    Some(Ok(Message::Close(_))) => {
-                        warn!("Kick Pusher соединение закрыто сервером");
-                        break;
-                    }
-                    Some(Err(e)) => {
-                        error!("Ошибка чтения Kick Pusher WebSocket: {}", e);
-                        break;
-                    }
-                    None => {
-                        warn!("Kick Pusher поток завершился");
-                        break;
-                    }
-                    _ => {} // Игнорируем Binary, Ping, Pong
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                if !heartbeat.alive(&mut write).await {
+                    warn!("Kick Pusher: таймаут ответа на WebSocket Ping");
+                    break;
                 }
             }
-            // Таймаут 1 секунда для проверки флага остановки
-            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
         }
     }
 
-    // Уведомляем frontend об отключении
-    let _ = app_handle.emit("kick-chat-disconnected", &channel_lower);
-    info!("Отключились от Kick канала {}", channel_lower);
+    if stage == PusherStage::Connected || should_stop.load(Ordering::Relaxed) {
+        let _ = app_handle.emit("kick-chat-disconnected", &channel_lower);
+    } else {
+        let _ = app_handle.emit("kick-chat-error", "Соединение с Kick прервано");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PusherStage {
+    Connecting,
+    Subscribing,
+    Connected,
+}
+
+fn confirms_subscription(message: &PusherMessage, room: &str) -> bool {
+    message.event == "pusher_internal:subscription_succeeded"
+        && message.channel.as_deref() == Some(room)
 }
 
 // ──────────────────────────────────────────────────────────
@@ -746,29 +698,52 @@ fn get_language(app_handle: &tauri::AppHandle) -> String {
         .unwrap_or_else(|| "ru".to_string())
 }
 
-/// Обрабатывает одно Pusher сообщение.
-async fn handle_pusher_message<S>(
-    raw: &str,
-    channel: &str,
-    app_handle: &tauri::AppHandle,
-    write: &mut futures_util::stream::SplitSink<S, Message>,
-) where
-    S: futures_util::Sink<Message> + Unpin,
-{
-    let pusher_msg: PusherMessage = match serde_json::from_str(raw) {
-        Ok(m) => m,
-        Err(_) => return,
-    };
+/// У Kick данные события приходят как вложенный объект или как JSON-строка.
+fn event_data<T: serde::de::DeserializeOwned>(data: &serde_json::Value) -> Option<T> {
+    match data {
+        serde_json::Value::String(raw) => serde_json::from_str(raw).ok(),
+        value => serde_json::from_value(value.clone()).ok(),
+    }
+}
 
-    match pusher_msg.event.as_str() {
-        // Keepalive: Pusher пингует нас
-        "pusher:ping" => {
-            let pong = serde_json::json!({"event": "pusher:pong", "data": {}});
-            let _ = write
-                .send(Message::Text(pong.to_string().into()))
-                .await;
+fn parse_moderation(msg: &PusherMessage) -> Option<Moderation> {
+    match msg.event.as_str() {
+        "App\\Events\\MessageDeletedEvent" => {
+            let deleted: KickMessageDeletedData = event_data(&msg.data)?;
+            // Вложенный id относится к сообщению, внешний может быть ID события.
+            let id = match deleted.message {
+                Some(message) => message.id,
+                None => deleted.id,
+            }?;
+            (!id.is_empty()).then_some(Moderation::Message(id))
         }
+        "App\\Events\\UserBannedEvent" => {
+            let banned: KickUserBannedData = event_data(&msg.data)?;
+            let user = banned.user?;
+            let name = user.slug.filter(|s| !s.is_empty()).or(user.username)?;
+            (!name.trim().is_empty()).then(|| Moderation::User(name.trim().to_lowercase()))
+        }
+        "App\\Events\\ChatroomClearEvent" => Some(Moderation::Channel),
+        _ => None,
+    }
+}
 
+/// Регистрируем запись до показа в интерфейсе, чтобы её можно было сразу отменить.
+fn dispatch_chat_message(app: &tauri::AppHandle, msg: ChatMessage) {
+    crate::tts::try_enqueue(app, &msg);
+    let _ = app.emit("chat-message", &msg);
+    if let Some(overlay) = app.try_state::<crate::overlay::OverlayState>() {
+        let _ = overlay.chat_tx.send(msg);
+    }
+}
+
+/// Обрабатывает одно Pusher сообщение после подтверждения подписки.
+fn handle_pusher_message(pusher_msg: PusherMessage, channel: &str, app_handle: &tauri::AppHandle) {
+    if let Some(action) = parse_moderation(&pusher_msg) {
+        action.apply(app_handle, "kick", channel);
+        return;
+    }
+    match pusher_msg.event.as_str() {
         // Новое сообщение в чате
         "App\\Events\\ChatMessageEvent" | "App\\Events\\ChatMessageSentEvent" => {
             // data — JSON строка внутри JSON (Pusher протокол)
@@ -781,78 +756,7 @@ async fn handle_pusher_message<S>(
             };
 
             if let Some(chat_msg) = parse_kick_message(&data_str, channel) {
-                let _ = app_handle.emit("chat-message", &chat_msg);
-                // Отправляем в OBS overlay через broadcast
-                if let Some(overlay) = app_handle.try_state::<crate::overlay::OverlayState>() {
-                    let _ = overlay.chat_tx.send(chat_msg.clone());
-                }
-                crate::tts::try_enqueue(app_handle, &chat_msg);
-            }
-        }
-
-        // Удаление сообщения
-        "App\\Events\\MessageDeletedEvent" => {
-            let data_str = match pusher_msg.data.as_str() {
-                Some(s) => s.to_string(),
-                None => match serde_json::to_string(&pusher_msg.data) {
-                    Ok(s) => s,
-                    Err(_) => return,
-                },
-            };
-
-            if let Ok(deleted) = serde_json::from_str::<KickMessageDeletedData>(&data_str) {
-                // message.id — ID удалённого сообщения, deleted.id — ID самого события удаления
-                let msg_id = deleted
-                    .message.and_then(|m| m.id)
-                    .or(deleted.id);
-                if let Some(id) = msg_id {
-                    info!("Kick: удаление сообщения {}", id);
-                    let _ = app_handle.emit("chat-msg-deleted", id.clone());
-                    // Отправляем в OBS overlay
-                    if let Some(overlay) = app_handle.try_state::<crate::overlay::OverlayState>() {
-                        let _ = overlay.command_tx.send(format!("delete:{}", id));
-                    }
-                }
-            }
-        }
-
-        // Очистка чата (бан пользователя)
-        "App\\Events\\UserBannedEvent" => {
-            let data_str = match pusher_msg.data.as_str() {
-                Some(s) => s.to_string(),
-                None => match serde_json::to_string(&pusher_msg.data) {
-                    Ok(s) => s,
-                    Err(_) => return,
-                },
-            };
-
-            if let Ok(banned) = serde_json::from_str::<KickUserBannedData>(&data_str) {
-                let username = banned
-                    .user
-                    .and_then(|u| u.slug.or(u.username));
-                if let Some(name) = username {
-                    info!("Kick: пользователь забанен — {}", name);
-                    let _ = app_handle.emit(
-                        "chat-user-cleared",
-                        serde_json::json!({ "platform": "kick", "username": name }),
-                    );
-                    // Отправляем в OBS overlay
-                    if let Some(overlay) = app_handle.try_state::<crate::overlay::OverlayState>() {
-                        let _ = overlay.command_tx.send(format!("clear_user:kick:{}", name));
-                    }
-                } else {
-                    info!("Kick: пользователь забанен (без имени)");
-                }
-            }
-        }
-
-        // Очистка всего чата — только сообщения Kick (Twitch не трогаем)
-        "App\\Events\\ChatroomClearEvent" => {
-            info!("Kick: полная очистка чата Kick");
-            let _ = app_handle.emit("chat-cleared", "kick");
-            // Отправляем в OBS overlay
-            if let Some(overlay) = app_handle.try_state::<crate::overlay::OverlayState>() {
-                let _ = overlay.command_tx.send("clear:kick".to_string());
+                dispatch_chat_message(app_handle, chat_msg);
             }
         }
 
@@ -895,7 +799,7 @@ async fn handle_pusher_message<S>(
                         },
                     )
                 };
-                info!("Kick: {} — {}", event_type, system_message);
+                info!("Kick: {}", event_type);
 
                 let chat_msg = ChatMessage {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -913,16 +817,12 @@ async fn handle_pusher_message<S>(
                     channel: channel.to_string(),
                     reply_to: None,
                     reply_text: None,
+                    reply_id: None,
+                    reply_username: None,
                     event_type: Some(event_type.to_string()),
                     system_message: Some(system_message),
                 };
-                let _ = app_handle.emit("chat-message", &chat_msg);
-                if let Some(overlay) =
-                    app_handle.try_state::<crate::overlay::OverlayState>()
-                {
-                    let _ = overlay.chat_tx.send(chat_msg.clone());
-                }
-                crate::tts::try_enqueue(app_handle, &chat_msg);
+                dispatch_chat_message(app_handle, chat_msg);
             }
         }
 
@@ -937,9 +837,7 @@ async fn handle_pusher_message<S>(
             };
 
             if let Ok(gift) = serde_json::from_str::<KickGiftedSubscriptionsData>(&data_str) {
-                let gifter = gift
-                    .gifter_username
-                    .unwrap_or_else(|| "???".to_string());
+                let gifter = gift.gifter_username.unwrap_or_else(|| "???".to_string());
                 let count = gift.gifted_usernames.map(|v| v.len()).unwrap_or(1);
                 let lang = get_language(app_handle);
                 let system_message = if lang == "ru" {
@@ -952,7 +850,7 @@ async fn handle_pusher_message<S>(
                 } else {
                     format!("{} gifted {} subs!", gifter, count)
                 };
-                info!("Kick: submysterygift — {}", system_message);
+                info!("Kick: submysterygift");
 
                 let chat_msg = ChatMessage {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -970,16 +868,12 @@ async fn handle_pusher_message<S>(
                     channel: channel.to_string(),
                     reply_to: None,
                     reply_text: None,
+                    reply_id: None,
+                    reply_username: None,
                     event_type: Some("submysterygift".to_string()),
                     system_message: Some(system_message),
                 };
-                let _ = app_handle.emit("chat-message", &chat_msg);
-                if let Some(overlay) =
-                    app_handle.try_state::<crate::overlay::OverlayState>()
-                {
-                    let _ = overlay.chat_tx.send(chat_msg.clone());
-                }
-                crate::tts::try_enqueue(app_handle, &chat_msg);
+                dispatch_chat_message(app_handle, chat_msg);
             }
         }
 
@@ -996,15 +890,8 @@ async fn handle_pusher_message<S>(
 
             let lang = get_language(app_handle);
             if let Some(chat_msg) = parse_kicks_gift(&data_str, channel, &lang) {
-                info!(
-                    "Kick: KicksGifted — {}",
-                    chat_msg.system_message.as_deref().unwrap_or("")
-                );
-                let _ = app_handle.emit("chat-message", &chat_msg);
-                if let Some(overlay) = app_handle.try_state::<crate::overlay::OverlayState>() {
-                    let _ = overlay.chat_tx.send(chat_msg.clone());
-                }
-                crate::tts::try_enqueue(app_handle, &chat_msg);
+                info!("Kick: KicksGifted");
+                dispatch_chat_message(app_handle, chat_msg);
             }
         }
 
@@ -1079,6 +966,8 @@ fn parse_kicks_gift(data_str: &str, channel: &str, lang: &str) -> Option<ChatMes
         channel: channel.to_string(),
         reply_to: None,
         reply_text: None,
+        reply_id: None,
+        reply_username: None,
         event_type: Some("kicks_gift".to_string()),
         system_message: Some(system_message),
     })
@@ -1099,7 +988,7 @@ fn parse_kick_message(data_str: &str, channel: &str) -> Option<ChatMessage> {
         }
     }
 
-    let username = data.sender.slug.clone();
+    let username = data.sender.slug.to_lowercase();
     let display_name = data.sender.username.clone();
 
     // Цвет ника
@@ -1148,24 +1037,27 @@ fn parse_kick_message(data_str: &str, channel: &str) -> Option<ChatMessage> {
                 .as_millis() as i64
         });
 
-    // Извлекаем reply info из metadata (если это ответ на сообщение)
-    let (reply_to, reply_text) = if data.msg_type.as_deref() == Some("reply") {
-        if let Some(ref meta) = data.metadata {
-            let author = meta
-                .original_sender
-                .as_ref()
-                .and_then(|s| s.username.clone());
-            let text = meta
-                .original_message
-                .as_ref()
-                .and_then(|m| m.content.clone());
-            (author, text)
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
+    // Сохраняем идентификатор оригинала и логин отдельно от отображаемого имени.
+    let metadata = data
+        .metadata
+        .filter(|_| data.msg_type.as_deref() == Some("reply"));
+    let sender = metadata
+        .as_ref()
+        .and_then(|meta| meta.original_sender.as_ref());
+    let original = metadata
+        .as_ref()
+        .and_then(|meta| meta.original_message.as_ref());
+    let reply_to = sender.and_then(|s| s.username.clone());
+    let reply_username = sender
+        .and_then(|s| s.slug.as_deref().filter(|s| !s.is_empty()))
+        .or(reply_to.as_deref())
+        .map(str::to_lowercase);
+    let reply_text = original.and_then(|m| m.content.clone());
+    let reply_id = original.and_then(|m| match m.id.as_ref()? {
+        serde_json::Value::String(id) if !id.is_empty() => Some(id.clone()),
+        serde_json::Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    });
 
     Some(ChatMessage {
         id: data.id,
@@ -1180,6 +1072,8 @@ fn parse_kick_message(data_str: &str, channel: &str) -> Option<ChatMessage> {
         channel: channel.to_string(),
         reply_to,
         reply_text,
+        reply_id,
+        reply_username,
         event_type: None,
         system_message: None,
     })
@@ -1217,10 +1111,7 @@ fn extract_kick_emotes(content: &str) -> (String, Vec<EmoteRef>) {
                     let char_end = clean.chars().count().saturating_sub(1);
 
                     // URL эмоута Kick
-                    let url = format!(
-                        "https://files.kick.com/emotes/{}/fullsize",
-                        emote_id
-                    );
+                    let url = format!("https://files.kick.com/emotes/{}/fullsize", emote_id);
 
                     emotes.push(EmoteRef {
                         id: emote_id.to_string(),
@@ -1315,7 +1206,8 @@ mod tests {
 
     #[test]
     fn parses_kicks_gift() {
-        let msg = parse_kicks_gift(KICKS_GIFT_JSON, "nodwingaming", "ru").expect("подарок распарсен");
+        let msg =
+            parse_kicks_gift(KICKS_GIFT_JSON, "nodwingaming", "ru").expect("подарок распарсен");
         assert_eq!(msg.display_name, "ramij700");
         assert_eq!(msg.username, "ramij700");
         assert_eq!(msg.event_type.as_deref(), Some("kicks_gift"));
@@ -1328,14 +1220,20 @@ mod tests {
 
         // Английская локализация
         let en = parse_kicks_gift(KICKS_GIFT_JSON, "c", "en").unwrap();
-        assert_eq!(en.system_message.as_deref(), Some("ramij700 sent Hell Yeah"));
+        assert_eq!(
+            en.system_message.as_deref(),
+            Some("ramij700 sent Hell Yeah")
+        );
     }
 
     #[test]
     fn parses_kicks_gift_with_message_and_amount() {
         let json = r##"{"message":"Привет всем!","sender":{"username":"viewer1","username_color":"#00FF00"},"gift":{"gift_id":"boom","name":"Boom","amount":5,"tier":"PREMIUM"}}"##;
         let msg = parse_kicks_gift(json, "c", "ru").expect("распарсен");
-        assert_eq!(msg.system_message.as_deref(), Some("viewer1 отправил Boom x5"));
+        assert_eq!(
+            msg.system_message.as_deref(),
+            Some("viewer1 отправил Boom x5")
+        );
         assert_eq!(msg.message, "Привет всем!");
     }
 
@@ -1348,11 +1246,85 @@ mod tests {
         assert!(parse_kicks_gift("not json", "c", "ru").is_none());
     }
 
+    #[test]
+    fn only_confirmation_for_main_chatroom_unlocks_chat() {
+        let room = "chatrooms.123.v2";
+        let mut msg = PusherMessage {
+            event: "pusher_internal:subscription_succeeded".into(),
+            channel: None,
+            data: serde_json::Value::Null,
+        };
+        assert!(!confirms_subscription(&msg, room));
+        for other in ["channel_123", "chatrooms.123", "chatrooms.456.v2"] {
+            msg.channel = Some(other.to_string());
+            assert!(!confirms_subscription(&msg, room));
+        }
+        msg.channel = Some(room.to_string());
+        assert!(confirms_subscription(&msg, room));
+        msg.event = "pusher:error".into();
+        assert!(!confirms_subscription(&msg, room));
+    }
+
+    #[test]
+    fn moderation_targets_message_or_user_not_event() {
+        let mut msg = PusherMessage {
+            event: "App\\Events\\MessageDeletedEvent".into(),
+            data: serde_json::json!({"id":"event","message":{"id":"original"}}),
+            channel: None,
+        };
+        assert_eq!(
+            parse_moderation(&msg),
+            Some(Moderation::Message("original".into()))
+        );
+        msg.data = serde_json::json!({"id":"event","message":{}});
+        assert_eq!(parse_moderation(&msg), None);
+        msg.data = serde_json::json!({"id":"legacy"});
+        assert_eq!(
+            parse_moderation(&msg),
+            Some(Moderation::Message("legacy".into()))
+        );
+        msg.event = "App\\Events\\UserBannedEvent".into();
+        msg.data = serde_json::json!(r#"{"user":{"slug":"User_1","username":"Display"}}"#);
+        assert_eq!(
+            parse_moderation(&msg),
+            Some(Moderation::User("user_1".into()))
+        );
+        msg.data = serde_json::json!({"user":{}});
+        assert_eq!(parse_moderation(&msg), None);
+        msg.event = "App\\Events\\ChatroomClearEvent".into();
+        assert_eq!(parse_moderation(&msg), Some(Moderation::Channel));
+    }
+
+    #[test]
+    fn reads_original_message_and_sender_without_changing_visible_names() {
+        let mut data = serde_json::json!({
+            "id":"reply", "type":"reply", "content":"ответ",
+            "sender":{"username":"User","slug":"USER"},
+            "metadata":{
+                "original_message":{"id":"original","content":"цитата"},
+                "original_sender":{"slug":"Login","username":"Автор"}
+            }
+        });
+        let parse =
+            |value: &serde_json::Value| parse_kick_message(&value.to_string(), "room").unwrap();
+        let reply = parse(&data);
+        assert_eq!(reply.id, "reply");
+        assert_eq!(reply.username, "user");
+        assert_eq!(reply.reply_id.as_deref(), Some("original"));
+        assert_eq!(reply.reply_username.as_deref(), Some("login"));
+        assert_eq!(reply.reply_to.as_deref(), Some("Автор"));
+        assert_eq!(reply.reply_text.as_deref(), Some("цитата"));
+        data["metadata"]["original_sender"] = serde_json::json!({"username":"User2"});
+        data["metadata"]["original_message"] = serde_json::json!({"content":"цитата"});
+        let reply = parse(&data);
+        assert!(reply.reply_id.is_none());
+        assert_eq!(reply.reply_username.as_deref(), Some("user2"));
+    }
+
     /// Инвентаризация ВСЕХ событий, которые Kick шлёт в chatroom-канал.
     /// `cargo test probe_kick_events -- --ignored --nocapture`
     ///
-    /// Печатает уникальные event-типы, помечая те, что мы НЕ обрабатываем,
-    /// и показывает их сырые данные — так видно новые фичи платформы.
+    /// Печатает только типы событий и счётчики без имён, текста и ID каналов.
     #[tokio::test]
     #[ignore]
     async fn probe_kick_events() {
@@ -1395,14 +1367,13 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");
         let chatroom_id = v["chatroom"]["id"].as_u64().expect("chatroom id");
         let channel_id = v["id"].as_u64().expect("channel id");
-        println!("chatroom_id={} channel_id={}", chatroom_id, channel_id);
 
         let (ws, _) = tokio_tungstenite::connect_async(resolve_pusher_url(Some(channel_id)).await)
             .await
             .expect("Pusher connect");
         let (mut write, mut read) = ws.split();
 
-        let mut seen: std::collections::BTreeMap<String, (usize, Vec<String>)> = Default::default();
+        let mut seen: std::collections::BTreeMap<String, usize> = Default::default();
         let deadline = tokio::time::sleep(std::time::Duration::from_secs(secs));
         tokio::pin!(deadline);
 
@@ -1430,22 +1401,15 @@ mod tests {
                             }
                             if pm.event.starts_with("pusher") { continue; }
 
-                            let raw = pm.data.as_str().map(|s| s.to_string())
-                                .unwrap_or_else(|| pm.data.to_string());
-                            // Ключ — событие + канал: важно знать, на какой
-                            // подписке оно приходит (чат или канал вещателя)
-                            let key = format!(
-                                "{}   @{}",
-                                pm.event,
-                                pm.channel.clone().unwrap_or_else(|| "?".into())
-                            );
-                            let entry = seen.entry(key)
-                                .or_insert((0, Vec::new()));
-                            entry.0 += 1;
-                            // Храним до 3 разных примеров — видно вариативность полей
-                            if entry.1.len() < 3 && !entry.1.contains(&raw) {
-                                entry.1.push(raw);
-                            }
+                            let source = match pm.channel.as_deref() {
+                                Some(ch) if ch.starts_with("chatrooms.") && ch.ends_with(".v2") => "chatrooms.v2",
+                                Some(ch) if ch.starts_with("chatrooms.") => "chatrooms",
+                                Some(ch) if ch.starts_with("channel_") => "channel_",
+                                Some(ch) if ch.starts_with("channel.") => "channel.",
+                                _ => "other",
+                            };
+                            let key = format!("{}   @{}", pm.event, source);
+                            *seen.entry(key).or_default() += 1;
                         }
                     }
                     Some(Err(_)) | None => break,
@@ -1454,21 +1418,20 @@ mod tests {
             }
         }
 
-        println!("\n=== События Kick за {}с на канале {} ===", secs, slug);
-        for (event, (count, samples)) in &seen {
+        println!("\n=== События Kick за {}с ===", secs);
+        for (event, count) in &seen {
             let name = event.split("   @").next().unwrap_or(event);
             let known = handled.contains(&name);
             println!(
                 "{} {:<70} x{}",
-                if known { "  [есть]" } else { "* [НОВОЕ]" },
+                if known {
+                    "  [есть]"
+                } else {
+                    "* [НОВОЕ]"
+                },
                 event,
                 count
             );
-            if !known {
-                for s in samples {
-                    println!("      данные: {}", s.chars().take(900).collect::<String>());
-                }
-            }
         }
         println!("Всего типов: {}", seen.len());
     }
@@ -1484,14 +1447,11 @@ mod tests {
         let slug = std::env::var("PROBE_KICK").unwrap_or_else(|_| "suspendas".to_string());
 
         let (chatroom_id, channel_id) = match fetch_chatroom_id(&slug).await {
-            Ok(ids) => {
-                println!("chatroom_id({}) = {} channel_id={:?}", slug, ids.0, ids.1);
-                ids
-            }
-            Err(e) => panic!("fetch_chatroom_id сломан: {}", e),
+            Ok(ids) => ids,
+            Err(_) => panic!("fetch_chatroom_id сломан"),
         };
         let pusher_url = resolve_pusher_url(channel_id).await;
-        println!("pusher url: {}", pusher_url);
+        let room = format!("chatrooms.{chatroom_id}.v2");
 
         let (ws, _) = tokio_tungstenite::connect_async(pusher_url)
             .await
@@ -1519,19 +1479,15 @@ mod tests {
                                     });
                                     write.send(Message::Text(sub.to_string().into())).await.unwrap();
                                 }
-                                "pusher_internal:subscription_succeeded" => subscribed = true,
-                                "pusher:error" => println!("  pusher error: {}", text),
+                                _ if confirms_subscription(&pm, &room) => subscribed = true,
+                                "pusher:error" => println!("  pusher error"),
                                 e if e.contains("ChatMessage") => {
                                     let data_str = pm.data.as_str().map(|s| s.to_string())
                                         .unwrap_or_else(|| pm.data.to_string());
-                                    if let Some(m) = parse_kick_message(&data_str, &slug) {
-                                        if chat_events < 3 {
-                                            println!("  msg: {}: {}", m.display_name, m.message);
-                                        }
+                                    if parse_kick_message(&data_str, &slug).is_some() {
                                         chat_events += 1;
                                     } else {
-                                        println!("  ПАРСИНГ СЛОМАН для: {}",
-                                            data_str.chars().take(200).collect::<String>());
+                                        println!("  ПАРСИНГ СЛОМАН");
                                     }
                                 }
                                 _ => {}
@@ -1549,7 +1505,10 @@ mod tests {
             "kick pusher: established={} subscribed={} parsed_msgs={}",
             established, subscribed, chat_events
         );
-        assert!(established, "Pusher connection_established не получен — app key протух?");
+        assert!(
+            established,
+            "Pusher connection_established не получен — app key протух?"
+        );
         assert!(subscribed, "Подписка на chatroom не подтверждена");
     }
 }

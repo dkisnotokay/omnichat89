@@ -1,6 +1,6 @@
 {
   "name": "omnichat",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Lightweight stream chat overlay for Twitch, Kick and more",
   "type": "module",
   "scripts": {
@@ -8,7 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:security": "node src/lib/security.test.ts"
+    "test:security": "node src/lib/security.test.ts",
+    "test:chat": "node --test --test-concurrency=1 src/lib/chat.test.ts src/lib/controls.test.ts"
   },
   "dependencies": {
     "@tauri-apps/plugin-clipboard-manager": "^2.3.2",

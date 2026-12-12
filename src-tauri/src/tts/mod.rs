@@ -1,205 +1,393 @@
-//! TTS менеджер — очередь сообщений, фильтрация, синтез и воспроизведение.
-//!
-//! Содержит:
-//! - `TtsState` — состояние TTS (Tauri managed state)
-//! - Фильтрация сообщений (по ролям, ключевым словам, чёрный/белый список)
-//! - Подготовка текста (удаление ссылок, эмоутов, символов)
-//! - Фоновый цикл обработки очереди
+//! Очередь озвучки, фильтры, синтез и воспроизведение.
 
 pub mod edge;
 pub mod player;
 pub mod settings;
 pub mod windows;
 
-use crate::chat::message::ChatMessage;
+use crate::chat::message::{ChatMessage, Platform};
 use rand::seq::SliceRandom;
 use settings::{TtsSettings, AVAILABLE_VOICES};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 
-/// Состояние TTS озвучки — хранится в Tauri managed state.
-pub struct TtsState {
-    /// Текущие настройки
-    pub settings: Arc<Mutex<TtsSettings>>,
-    /// Очередь текстов для озвучки
-    pub queue: Arc<Mutex<VecDeque<String>>>,
-    /// Идёт ли сейчас воспроизведение
-    pub is_speaking: Arc<AtomicBool>,
-    /// Флаг: пропустить текущее сообщение
-    pub skip_current: Arc<AtomicBool>,
-    /// Флаг: очистить очередь
-    pub clear_queue: Arc<AtomicBool>,
-    /// Счётчик пропущенных сообщений (переполнение очереди / ошибки синтеза)
-    pub skipped: Arc<AtomicUsize>,
-    /// Уведомление о новых сообщениях в очереди
-    pub notify: Arc<Notify>,
+/// Одна запись сохраняет идентичность от приёма чата до окончания звука.
+/// Отмена принадлежит конкретной записи, даже если тексты или ID совпадают.
+struct Speech {
+    platform: &'static str,
+    channel: String,
+    id: String,
+    username: String,
+    text: String,
+    cancelled: watch::Sender<bool>,
 }
 
-impl Default for TtsState {
-    fn default() -> Self {
-        Self {
-            settings: Arc::new(Mutex::new(TtsSettings::default())),
-            queue: Arc::new(Mutex::new(VecDeque::new())),
-            is_speaking: Arc::new(AtomicBool::new(false)),
-            skip_current: Arc::new(AtomicBool::new(false)),
-            clear_queue: Arc::new(AtomicBool::new(false)),
-            skipped: Arc::new(AtomicUsize::new(0)),
-            notify: Arc::new(Notify::new()),
+impl Speech {
+    fn in_channel(&self, platform: &str, channel: &str) -> bool {
+        self.platform.eq_ignore_ascii_case(platform)
+            && self
+                .channel
+                .eq_ignore_ascii_case(channel.trim_start_matches('#'))
+    }
+
+    fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
+
+    async fn synthesize(&self, params: VoiceParams) -> Result<Vec<u8>, ()> {
+        self.cancellable(synthesize_with_retry(&params, &self.text))
+            .await
+    }
+
+    async fn cancellable(
+        &self,
+        work: impl std::future::Future<Output = Result<Vec<u8>, String>>,
+    ) -> Result<Vec<u8>, ()> {
+        let mut cancelled = self.cancelled.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|&stop| stop) => Err(()),
+            audio = work => audio.map_err(|_| ()),
         }
     }
 }
 
-/// Payload события tts-status для frontend.
-#[derive(Debug, Clone, serde::Serialize)]
+/// Во время предзагрузки запись остаётся в очереди до начала воспроизведения.
+/// Поэтому её можно удалить, вытеснить при переполнении или отменить по ID.
+struct Pending {
+    speech: Arc<Speech>,
+    prefetch: Option<tokio::task::JoinHandle<Result<Vec<u8>, ()>>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    settings: TtsSettings,
+    pending: VecDeque<Pending>,
+    // Удаление может прийти по другому топику раньше сообщения. Храним
+    // ограниченное число идентификаторов в памяти, без текста и авторов.
+    deleted: VecDeque<String>,
+    current: Option<Arc<Speech>>,
+    speaking: bool,
+    skipped: usize,
+    pause: Option<Arc<Notify>>,
+}
+
+impl Queue {
+    fn message_key(platform: &str, channel: &str, id: &str) -> String {
+        format!(
+            "{platform}:{}:{id}",
+            channel.trim_start_matches('#').to_ascii_lowercase()
+        )
+    }
+
+    fn delete_message(&mut self, platform: &str, channel: &str, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        self.cancel_matching(|s| s.in_channel(platform, channel) && s.id == id);
+        Self::remember(&mut self.deleted, Self::message_key(platform, channel, id));
+    }
+
+    fn remember(recent: &mut VecDeque<String>, key: String) {
+        if !recent.contains(&key) {
+            if recent.len() == 512 {
+                recent.pop_front();
+            }
+            recent.push_back(key);
+        }
+    }
+
+    fn status(&self) -> TtsStatusPayload {
+        TtsStatusPayload {
+            is_speaking: self.speaking,
+            queue_size: self.pending.len() + usize::from(self.current.is_some() && !self.speaking),
+            skipped: self.skipped,
+        }
+    }
+
+    fn enqueue(&mut self, msg: &ChatMessage) -> bool {
+        if !self.settings.enabled {
+            return false;
+        }
+        let platform = match msg.platform {
+            Platform::Twitch => "twitch",
+            Platform::Kick => "kick",
+        };
+        // Повторная доставка после восстановления связи или через второй
+        // топик не должна вытеснять свежие реплики из заполненной очереди.
+        let duplicate = |s: &Speech| s.id == msg.id && s.in_channel(platform, &msg.channel);
+        if !msg.id.is_empty()
+            && (self.current.as_deref().is_some_and(duplicate)
+                || self.pending.iter().any(|entry| duplicate(&entry.speech))
+                || (!self.deleted.is_empty()
+                    && self
+                        .deleted
+                        .contains(&Self::message_key(platform, &msg.channel, &msg.id))))
+        {
+            return false;
+        }
+        let Some(text) = filtered_text(msg, &self.settings) else {
+            return false;
+        };
+
+        while self.pending.len() >= self.settings.max_queue_size.max(1) {
+            if let Some(old) = self.pending.pop_front() {
+                old.speech.cancel();
+                self.skipped += 1;
+                log::warn!("TTS: переполнение очереди");
+            }
+        }
+
+        self.pending.push_back(Pending {
+            speech: Arc::new(Speech {
+                platform,
+                channel: msg.channel.trim_start_matches('#').to_owned(),
+                id: msg.id.clone(),
+                username: msg.username.to_lowercase(),
+                text,
+                cancelled: watch::Sender::new(false),
+            }),
+            prefetch: None,
+        });
+        true
+    }
+
+    fn skip(&mut self) {
+        if let Some(speech) = self.current.take() {
+            speech.cancel();
+            self.speaking = false;
+        }
+    }
+
+    fn cancel_matching(&mut self, matches: impl Fn(&Speech) -> bool) {
+        let deleted = &mut self.deleted;
+        let mut removed = |speech: &Speech| {
+            if !matches(speech) {
+                return false;
+            }
+            Self::remember(
+                deleted,
+                Self::message_key(speech.platform, &speech.channel, &speech.id),
+            );
+            speech.cancel();
+            true
+        };
+        if self.current.as_deref().is_some_and(&mut removed) {
+            self.current = None;
+            self.speaking = false;
+        }
+        self.pending.retain(|entry| !removed(&entry.speech));
+    }
+
+    fn stop_all(&mut self) {
+        self.cancel_matching(|_| true);
+        self.skipped = 0;
+        if let Some(pause) = self.pause.take() {
+            pause.notify_one();
+        }
+    }
+
+    fn set_settings(&mut self, settings: TtsSettings) {
+        if self.settings.enabled && !settings.enabled {
+            self.stop_all();
+        }
+        self.settings = settings;
+    }
+
+    fn begin(&mut self) -> Option<Pending> {
+        self.pause = None;
+        let next = self.pending.pop_front()?;
+        self.current = Some(next.speech.clone());
+        Some(next)
+    }
+
+    fn is_current(&self, speech: &Arc<Speech>) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, speech))
+    }
+
+    fn begin_playback(&mut self, speech: &Arc<Speech>) -> bool {
+        // Между завершением синтеза и запуском звука могла прийти модерация.
+        if !self.is_current(speech) {
+            return false;
+        }
+        self.speaking = true;
+        true
+    }
+
+    fn prefetch_next(&mut self) {
+        if let Some(next) = self.pending.front_mut() {
+            let item = next.speech.clone();
+            let params = voice_params(&self.settings);
+            next.prefetch = Some(tokio::spawn(async move { item.synthesize(params).await }));
+        }
+    }
+
+    fn finish(&mut self, speech: &Arc<Speech>, played: bool) -> Option<(Arc<Notify>, Duration)> {
+        if !self.is_current(speech) {
+            return None;
+        }
+        self.current = None;
+        self.speaking = false;
+        if !played {
+            self.skipped += 1;
+            log::error!("TTS: ошибка синтеза или воспроизведения");
+            return None;
+        }
+        if self.settings.pause_ms == 0 {
+            return None;
+        }
+        let pause = Arc::new(Notify::new());
+        self.pause = Some(pause.clone());
+        Some((pause, Duration::from_millis(self.settings.pause_ms)))
+    }
+}
+
+/// Состояние озвучки. В блокировке нет ожиданий синтеза, звука или таймеров.
+#[derive(Default)]
+pub struct TtsState {
+    queue: Mutex<Queue>,
+    notify: Notify,
+}
+
+impl TtsState {
+    fn update<T>(&self, app: &AppHandle, operation: impl FnOnce(&mut Queue) -> T) -> T {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let before = q.status();
+        let result = operation(&mut q);
+        let after = q.status();
+        // Сохраняем порядок событий при одновременных командах и сообщениях.
+        if before != after {
+            let _ = app.emit("tts-status", after);
+        }
+        result
+    }
+
+    /// Пропустить только текущий синтез или воспроизведение.
+    pub fn skip(&self, app: &AppHandle) {
+        self.update(app, Queue::skip);
+    }
+
+    /// Остановить звук и синтез, очистить очередь и сбросить счётчик пропусков.
+    pub fn stop_all(&self, app: &AppHandle) {
+        self.update(app, Queue::stop_all);
+    }
+
+    /// Применить настройки и одновременно остановить озвучку при выключении.
+    pub fn set_settings(&self, app: &AppHandle, settings: TtsSettings) {
+        self.update(app, |q| q.set_settings(settings));
+    }
+}
+
+/// Статус озвучки для интерфейса.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TtsStatusPayload {
     pub is_speaking: bool,
     pub queue_size: usize,
-    /// Сколько сообщений было пропущено (переполнение очереди / ошибки синтеза)
     pub skipped: usize,
 }
 
-/// Попробовать добавить сообщение в очередь TTS.
-///
-/// Проверяет все фильтры, подготавливает текст и добавляет в очередь.
-/// Порядок проверок:
-/// 1. whitelist → bypass всех фильтров
-/// 2. blacklist → блокировка
-/// 3. keywords → проверка триггеров
-/// 4. roles → проверка ролей (если read_all=false)
-/// 5. word_filter → блокировка по словам
-/// 6. Подготовка текста → очередь
-pub fn try_enqueue(app_handle: &AppHandle, msg: &ChatMessage) {
-    let state: tauri::State<TtsState> = app_handle.state();
-    let settings = state.settings.clone();
-    let queue = state.queue.clone();
-    let notify = state.notify.clone();
-    let is_speaking = state.is_speaking.clone();
-    let skipped = state.skipped.clone();
+/// Удалить одно сообщение из озвучки при модерации.
+pub fn cancel_message(app: &AppHandle, platform: &str, channel: &str, msg_id: &str) {
+    app.state::<TtsState>()
+        .update(app, |q| q.delete_message(platform, channel, msg_id));
+}
 
-    let msg = msg.clone();
-    let app = app_handle.clone();
-
-    tauri::async_runtime::spawn(async move {
-        let s = settings.lock().await;
-
-        if !s.enabled {
-            log::debug!("TTS выключен, пропускаем сообщение");
-            return;
-        }
-
-        // Фильтр системных событий:
-        // - sub/resub/raid/gift/announcement/viewermilestone → никогда не озвучивать
-        // - highlighted → только если read_highlighted включён
-        // - action (/me) → обычное сообщение, проходит все фильтры
-        if let Some(ref event_type) = msg.event_type {
-            match event_type.as_str() {
-                "action" => {
-                    // /me сообщения проходят через обычные фильтры
-                }
-                "highlighted" => {
-                    if !s.read_highlighted {
-                        log::debug!("TTS: highlighted сообщение, read_highlighted=false, пропускаем");
-                        return;
-                    }
-                    // Highlighted проходит через обычные фильтры
-                }
-                _ => {
-                    log::debug!("TTS: системное событие '{}', пропускаем", event_type);
-                    return;
-                }
-            }
-        }
-
-        log::info!("TTS: получено сообщение от {}: {}", msg.username, msg.message);
-
-        let username_lower = msg.username.to_lowercase();
-
-        // 1. Белый список — bypass всех фильтров
-        let is_whitelisted = s
-            .whitelist
-            .iter()
-            .any(|w| w.to_lowercase() == username_lower);
-
-        if !is_whitelisted {
-            // 2. Чёрный список
-            if s.blacklist
-                .iter()
-                .any(|b| b.to_lowercase() == username_lower)
-            {
-                return;
-            }
-
-            // 3. Ключевые слова
-            if s.use_keywords {
-                let has_keyword = s
-                    .keywords
-                    .iter()
-                    .any(|kw| msg.message.starts_with(kw.as_str()));
-                if !has_keyword {
-                    return;
-                }
-            }
-
-            // 4. Фильтр ответов (независимый от read_all)
-            if !s.read_replies && msg.reply_to.is_some() {
-                return;
-            }
-
-            // 5. Фильтр по ролям
-            if !s.read_all {
-                let has_badge = |id: &str| msg.badges.iter().any(|b| b.id == id);
-
-                let should_read = (s.read_subscribers && has_badge("subscriber"))
-                    || (s.read_vip && has_badge("vip"))
-                    || (s.read_moderators
-                        && (has_badge("moderator") || has_badge("broadcaster")));
-
-                if !should_read {
-                    return;
-                }
-            }
-
-            // 5. Фильтр слов
-            let msg_lower = msg.message.to_lowercase();
-            if s.word_filter
-                .iter()
-                .any(|w| !w.is_empty() && msg_lower.contains(&w.to_lowercase()))
-            {
-                return;
-            }
-        }
-
-        // 6. Подготовка текста
-        let text = prepare_text(&msg, &s);
-
-        if text.trim().is_empty() {
-            return;
-        }
-
-        // 7. Переполнение очереди: выбрасываем СТАРЫЕ сообщения, читаем свежие
-        let mut q = queue.lock().await;
-        while q.len() >= s.max_queue_size {
-            q.pop_front();
-            let total = skipped.fetch_add(1, Ordering::Relaxed) + 1;
-            log::warn!("TTS: очередь переполнена, пропущено старое сообщение (всего {})", total);
-        }
-        q.push_back(text.clone());
-        let queue_size = q.len();
-        drop(q);
-        drop(s);
-
-        log::info!("TTS: добавлено в очередь [{}]: \"{}\"", queue_size, text);
-        notify.notify_one();
-        emit_tts_status(
-            &app,
-            is_speaking.load(Ordering::Relaxed),
-            queue_size,
-            skipped.load(Ordering::Relaxed),
-        );
+/// Снять с озвучки сообщения заблокированного пользователя в одном канале.
+pub fn cancel_user(app: &AppHandle, platform: &str, channel: &str, username: &str) {
+    let username = username.to_lowercase();
+    app.state::<TtsState>().update(app, |q| {
+        q.cancel_matching(|s| s.in_channel(platform, channel) && s.username == username);
     });
+}
+
+/// Снять с озвучки все сообщения одного канала.
+pub fn cancel_channel(app: &AppHandle, platform: &str, channel: &str) {
+    app.state::<TtsState>().update(app, |q| {
+        q.cancel_matching(|s| s.in_channel(platform, channel));
+    });
+}
+
+/// Регистрируем запись синхронно: последующее удаление или очистка уже видит её.
+pub fn try_enqueue(app: &AppHandle, msg: &ChatMessage) {
+    let state = app.state::<TtsState>();
+    if state.update(app, |q| q.enqueue(msg)) {
+        state.notify.notify_one();
+    }
+}
+
+fn filtered_text(msg: &ChatMessage, s: &TtsSettings) -> Option<String> {
+    if !s.enabled {
+        return None;
+    }
+    match msg.event_type.as_deref() {
+        None | Some("action") => {}
+        Some("highlighted") if s.read_highlighted => {}
+        _ => return None,
+    }
+
+    let username_lower = msg.username.to_lowercase();
+
+    // 1. Белый список — bypass всех фильтров
+    let is_whitelisted = s
+        .whitelist
+        .iter()
+        .any(|w| w.to_lowercase() == username_lower);
+
+    if !is_whitelisted {
+        // 2. Чёрный список
+        if s.blacklist
+            .iter()
+            .any(|b| b.to_lowercase() == username_lower)
+        {
+            return None;
+        }
+
+        // 3. Ключевые слова
+        if s.use_keywords {
+            let has_keyword = s
+                .keywords
+                .iter()
+                .any(|kw| msg.message.starts_with(kw.as_str()));
+            if !has_keyword {
+                return None;
+            }
+        }
+
+        // 4. Фильтр ответов (независимый от read_all)
+        if !s.read_replies && msg.reply_to.is_some() {
+            return None;
+        }
+
+        // 5. Фильтр по ролям
+        if !s.read_all {
+            let has_badge = |id: &str| msg.badges.iter().any(|b| b.id == id);
+
+            let should_read = (s.read_subscribers && has_badge("subscriber"))
+                || (s.read_vip && has_badge("vip"))
+                || (s.read_moderators && (has_badge("moderator") || has_badge("broadcaster")));
+
+            if !should_read {
+                return None;
+            }
+        }
+
+        // 5. Фильтр слов
+        let msg_lower = msg.message.to_lowercase();
+        if s.word_filter
+            .iter()
+            .any(|w| !w.is_empty() && msg_lower.contains(&w.to_lowercase()))
+        {
+            return None;
+        }
+    }
+
+    let text = prepare_text(msg, s);
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Подготовить текст сообщения для озвучки.
@@ -263,7 +451,11 @@ fn prepare_text(msg: &ChatMessage, settings: &TtsSettings) -> String {
 
     // Добавить имя пользователя (связка по языку интерфейса)
     if settings.read_usernames && !text.is_empty() {
-        let verb = if settings.language == "en" { "said" } else { "сказал" };
+        let verb = if settings.language == "en" {
+            "said"
+        } else {
+            "сказал"
+        };
         text = format!("{} {}: {}", msg.display_name, verb, text);
     }
 
@@ -283,7 +475,6 @@ fn remove_urls(text: &str) -> String {
 }
 
 /// Параметры синтеза, прочитанные из настроек.
-#[derive(Clone)]
 struct VoiceParams {
     engine: String,
     voice: String,
@@ -291,7 +482,33 @@ struct VoiceParams {
     language: String,
     rate: i32,
     volume: i32,
-    pause_ms: u64,
+}
+
+fn voice_params(s: &TtsSettings) -> VoiceParams {
+    let voice = if s.voice.starts_with("random") {
+        // "random-ru" → фильтр по "ru-", "random-en" → по "en-", "random" → все
+        let lang_prefix = s.voice.strip_prefix("random-").unwrap_or("");
+        let voices: Vec<&str> = AVAILABLE_VOICES
+            .iter()
+            .filter(|(v, _)| lang_prefix.is_empty() || v.starts_with(lang_prefix))
+            .map(|(v, _)| *v)
+            .collect();
+        let mut rng = rand::thread_rng();
+        voices
+            .choose(&mut rng)
+            .unwrap_or(&"ru-RU-DmitryNeural")
+            .to_string()
+    } else {
+        s.voice.clone()
+    };
+    VoiceParams {
+        engine: s.engine.clone(),
+        voice,
+        windows_voice: s.windows_voice.clone(),
+        language: s.language.clone(),
+        rate: s.rate,
+        volume: s.volume,
+    }
 }
 
 /// Синтезировать выбранным движком (edge / windows).
@@ -308,260 +525,327 @@ async fn synthesize_engine(p: &VoiceParams, text: &str) -> Result<Vec<u8>, Strin
 async fn synthesize_with_retry(p: &VoiceParams, text: &str) -> Result<Vec<u8>, String> {
     match synthesize_engine(p, text).await {
         Ok(data) => Ok(data),
-        Err(e) => {
-            log::warn!("TTS: ошибка синтеза, повтор через 500мс: {}", e);
+        Err(reason) => {
+            if p.engine == "windows" {
+                log::warn!("Windows TTS: ошибка синтеза, повтор через 500 мс");
+            } else {
+                // Клиент Edge возвращает только категорию сбоя, включая HTTP 403/429.
+                log::warn!("Синтез Edge TTS: {reason}, повтор через 500 мс");
+            }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             synthesize_engine(p, text).await
         }
     }
 }
 
-/// Запустить фоновый TTS процессор.
-///
-/// Создаёт поток для аудио плеера (rodio) и async задачу для обработки очереди.
-/// Связь между ними через mpsc каналы.
-pub fn start_tts_processor(app_handle: AppHandle) {
-    log::info!("TTS процессор запускается...");
-    let state: tauri::State<TtsState> = app_handle.state();
-    let settings = state.settings.clone();
-    let queue = state.queue.clone();
-    let is_speaking = state.is_speaking.clone();
-    let skip_current = state.skip_current.clone();
-    let clear_queue = state.clear_queue.clone();
-    let skipped = state.skipped.clone();
-    let notify = state.notify.clone();
+struct Playback {
+    audio: Vec<u8>,
+    cancelled: watch::Receiver<bool>,
+    done: oneshot::Sender<bool>,
+}
 
-    // Каналы для общения с плеером
-    let (play_tx, play_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-
-    // Плеер в отдельном OS-потоке (rodio OutputStream не Send)
-    let skip_for_player = skip_current.clone();
-    let speaking_for_player = is_speaking.clone();
-    std::thread::spawn(move || {
-        let player = match player::TtsPlayer::new() {
-            Ok(p) => p,
-            Err(e) => {
-                log::error!("Не удалось инициализировать аудио плеер: {}", e);
-                return;
-            }
+// OutputStream остаётся в одном потоке. Если устройство недоступно, завершаем
+// конкретную фразу с ошибкой и пробуем открыть устройство при следующем запросе.
+fn player_loop(receiver: std::sync::mpsc::Receiver<Playback>) {
+    let mut player = None;
+    for request in receiver {
+        if *request.cancelled.borrow() {
+            let _ = request.done.send(false);
+            continue;
+        }
+        let output = match player.take() {
+            Some(output) => output,
+            None => match player::TtsPlayer::new() {
+                Ok(output) => output,
+                Err(_) => {
+                    log::error!("TTS: аудиоустройство недоступно");
+                    let _ = request.done.send(false);
+                    continue;
+                }
+            },
         };
-
-        while let Ok(audio_data) = play_rx.recv() {
-            // Проверяем skip перед воспроизведением
-            if skip_for_player.load(Ordering::Relaxed) {
-                skip_for_player.store(false, Ordering::Relaxed);
-                let _ = done_tx.send(());
-                continue;
-            }
-            speaking_for_player.store(true, Ordering::Relaxed);
-            let _ = player.play_mp3(audio_data);
-            speaking_for_player.store(false, Ordering::Relaxed);
-            let _ = done_tx.send(());
+        let result = output.play(request.audio, request.cancelled);
+        if result.is_ok() {
+            player = Some(output);
+        } else {
+            log::error!("TTS: ошибка проигрывателя");
         }
-    });
+        let _ = request.done.send(result.unwrap_or(false));
+    }
+}
 
-    // Обёртка done_rx для async
-    let done_rx = Arc::new(tokio::sync::Mutex::new(done_rx));
+async fn play(player: &std::sync::mpsc::Sender<Playback>, speech: &Speech, audio: Vec<u8>) -> bool {
+    let (done, result) = oneshot::channel();
+    let request = Playback {
+        audio,
+        cancelled: speech.cancelled.subscribe(),
+        done,
+    };
+    if player.send(request).is_err() {
+        log::error!("TTS: поток проигрывателя завершён");
+        return false;
+    }
+    result.await.unwrap_or(false)
+}
 
-    // Async цикл обработки очереди с prefetch:
-    // Пока текущее сообщение воспроизводится, следующее уже синтезируется.
-    // prefetched хранит (текст, аудио) чтобы не перепутать сообщения.
+/// Запустить обработчик очереди и отдельный поток вывода звука.
+pub fn start_tts_processor(app: AppHandle) {
+    let (player, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || player_loop(receiver));
+
     tauri::async_runtime::spawn(async move {
-        let mut prefetched: Option<(String, Vec<u8>)> = None;
-
-        /// Читает движок/голоса/rate/volume из настроек.
-        /// Поддерживает "random-ru" и "random-en" для случайного выбора по языку.
-        async fn read_voice_params(settings: &Mutex<settings::TtsSettings>) -> VoiceParams {
-            let s = settings.lock().await;
-            let voice = if s.voice.starts_with("random") {
-                // "random-ru" → фильтр по "ru-", "random-en" → по "en-", "random" → все
-                let lang_prefix = s.voice.strip_prefix("random-").unwrap_or("");
-                let voices: Vec<&str> = AVAILABLE_VOICES
-                    .iter()
-                    .filter(|(v, _)| lang_prefix.is_empty() || v.starts_with(lang_prefix))
-                    .map(|(v, _)| *v)
-                    .collect();
-                let mut rng = rand::thread_rng();
-                voices
-                    .choose(&mut rng)
-                    .unwrap_or(&"ru-RU-DmitryNeural")
-                    .to_string()
-            } else {
-                s.voice.clone()
-            };
-            VoiceParams {
-                engine: s.engine.clone(),
-                voice,
-                windows_voice: s.windows_voice.clone(),
-                language: s.language.clone(),
-                rate: s.rate,
-                volume: s.volume,
-                pause_ms: s.pause_ms,
-            }
-        }
-
+        let state = app.state::<TtsState>();
         loop {
-            // Ждём уведомления или периодическую проверку
-            tokio::select! {
-                _ = notify.notified() => {}
-                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
-            }
-
-            // Очистка очереди (сбрасывает и счётчик пропущенных)
-            if clear_queue.load(Ordering::Relaxed) {
-                clear_queue.store(false, Ordering::Relaxed);
-                prefetched = None;
-                skipped.store(0, Ordering::Relaxed);
-                let mut q = queue.lock().await;
-                q.clear();
-                emit_tts_status(&app_handle, is_speaking.load(Ordering::Relaxed), 0, 0);
+            let Some(Pending { speech, prefetch }) = state.update(&app, Queue::begin) else {
+                state.notify.notified().await;
                 continue;
-            }
+            };
 
-            // Если сейчас воспроизводится — ждём
-            if is_speaking.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            // Определяем текст и аудио: из prefetch или из очереди
-            let (text, audio_data) = if let Some((ptext, pdata)) = prefetched.take() {
-                // Есть prefetch — используем его напрямую
-                log::info!("TTS: используем prefetch для \"{}\"", ptext);
-                (ptext, pdata)
+            let audio = if let Some(task) = prefetch {
+                task.await.unwrap_or(Err(()))
             } else {
-                // Берём из очереди
-                let text = {
-                    let mut q = queue.lock().await;
-                    q.pop_front()
-                };
-                let text = match text {
-                    Some(t) => t,
-                    None => continue,
-                };
-
-                log::info!("TTS процессор: синтез \"{}\"", text);
-                let params = read_voice_params(&settings).await;
-
-                match synthesize_with_retry(&params, &text).await {
-                    Ok(data) => {
-                        log::info!("TTS: синтез OK, {} байт", data.len());
-                        (text, data)
-                    }
-                    Err(e) => {
-                        log::error!("Ошибка синтеза TTS (после повтора): {}", e);
-                        let total = skipped.fetch_add(1, Ordering::Relaxed) + 1;
-                        let q = queue.lock().await;
-                        emit_tts_status(
-                            &app_handle,
-                            is_speaking.load(Ordering::Relaxed),
-                            q.len(),
-                            total,
-                        );
-                        continue;
-                    }
-                }
+                let params = state.update(&app, |q| voice_params(&q.settings));
+                speech.synthesize(params).await
             };
 
-            // Проверяем skip
-            if skip_current.load(Ordering::Relaxed) {
-                skip_current.store(false, Ordering::Relaxed);
-                prefetched = None;
-                continue;
-            }
-
-            // Воспроизводим
-            log::info!("TTS: воспроизводим \"{}\"", text);
-            is_speaking.store(true, Ordering::Relaxed);
-            {
-                let q = queue.lock().await;
-                emit_tts_status(&app_handle, true, q.len(), skipped.load(Ordering::Relaxed));
-            }
-            let _ = play_tx.send(audio_data);
-
-            // Пока воспроизводится — синтезируем следующее сообщение (prefetch)
-            let next_text = {
-                let mut q = queue.lock().await;
-                q.pop_front()
-            };
-
-            if let Some(next) = next_text {
-                log::info!("TTS prefetch: синтезируем \"{}\"", next);
-                let next_params = read_voice_params(&settings).await;
-                // Копия текста: при skip/ошибке вернём сообщение в очередь, а не потеряем
-                let next_for_requeue = next.clone();
-
-                let prefetch_handle = tauri::async_runtime::spawn(async move {
-                    synthesize_with_retry(&next_params, &next)
-                        .await
-                        .map(|data| (next, data))
+            let played = if let Ok(bytes) = audio {
+                let active = state.update(&app, |q| {
+                    if !q.begin_playback(&speech) {
+                        return false;
+                    }
+                    q.prefetch_next();
+                    true
                 });
-
-                // Ждём окончания воспроизведения текущего
-                {
-                    let mut rx = done_rx.lock().await;
-                    let _ = rx.recv().await;
-                }
-
-                if clear_queue.load(Ordering::Relaxed) {
-                    // Очистка — prefetch-сообщение тоже выбрасываем (намеренно)
-                    prefetch_handle.abort();
-                    prefetched = None;
-                } else if skip_current.load(Ordering::Relaxed) {
-                    // Skip относится к ТЕКУЩЕМУ сообщению — prefetch возвращаем в очередь
-                    prefetch_handle.abort();
-                    prefetched = None;
-                    let mut q = queue.lock().await;
-                    q.push_front(next_for_requeue);
-                } else {
-                    match prefetch_handle.await {
-                        Ok(Ok((ptext, pdata))) => {
-                            log::info!("TTS prefetch OK для \"{}\"", ptext);
-                            prefetched = Some((ptext, pdata));
-                        }
-                        Ok(Err(e)) => {
-                            // Синтез не удался даже с повтором — сообщение пропущено
-                            log::error!("Ошибка prefetch TTS: {}", e);
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(_) => {
-                            // Задача упала — возвращаем сообщение в очередь
-                            let mut q = queue.lock().await;
-                            q.push_front(next_for_requeue);
-                        }
-                    }
-                }
+                active && play(&player, &speech, bytes).await
             } else {
-                // Очередь пуста — просто ждём окончания воспроизведения
-                let mut rx = done_rx.lock().await;
-                let _ = rx.recv().await;
-            }
-
-            is_speaking.store(false, Ordering::Relaxed);
-            skip_current.store(false, Ordering::Relaxed);
-
-            // Пауза между сообщениями
-            let pause_ms = read_voice_params(&settings).await.pause_ms;
-            if pause_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
-            }
-
-            {
-                let q = queue.lock().await;
-                emit_tts_status(&app_handle, false, q.len(), skipped.load(Ordering::Relaxed));
+                false
+            };
+            let pause = state.update(&app, |q| q.finish(&speech, played));
+            if let Some((interrupt, duration)) = pause {
+                tokio::select! {
+                    _ = tokio::time::sleep(duration) => {}
+                    _ = interrupt.notified() => {}
+                }
             }
         }
     });
 }
 
-/// Отправить статус TTS во frontend.
-fn emit_tts_status(app_handle: &AppHandle, is_speaking: bool, queue_size: usize, skipped: usize) {
-    let _ = app_handle.emit(
-        "tts-status",
-        TtsStatusPayload {
-            is_speaking,
-            queue_size,
-            skipped,
-        },
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enabled_queue() -> Queue {
+        let mut q = Queue::default();
+        q.settings.enabled = true;
+        q
+    }
+
+    fn message(id: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.into(),
+            platform: Platform::Twitch,
+            channel: "channel".into(),
+            username: "user".into(),
+            display_name: "User".into(),
+            message: "same text".into(),
+            timestamp: 0,
+            badges: vec![],
+            emotes: vec![],
+            color: None,
+            reply_to: None,
+            reply_text: None,
+            reply_id: None,
+            reply_username: None,
+            event_type: None,
+            system_message: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_interrupts_only_current_and_keeps_prefetched_audio() {
+        let mut q = enabled_queue();
+        q.enqueue(&message("one"));
+        q.enqueue(&message("two"));
+        let first = q.begin().unwrap().speech;
+        assert!(q.begin_playback(&first));
+        q.pending[0].prefetch = Some(tokio::spawn(async { Ok(vec![42]) }));
+        assert_eq!(q.status().queue_size, 1);
+        q.skip();
+        q.skip();
+        assert!(*first.cancelled.borrow());
+        assert!(!q.status().is_speaking);
+        assert!(q.finish(&first, false).is_none());
+        let next = q.begin().unwrap();
+        assert_eq!(next.speech.id, "two");
+        assert!(!*next.speech.cancelled.borrow());
+        assert_eq!(next.prefetch.unwrap().await.unwrap().unwrap(), vec![42]);
+        assert_eq!(q.status().skipped, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_synthesis_stops_waiting_and_late_result_is_ignored() {
+        let mut q = enabled_queue();
+        q.enqueue(&message("same-id"));
+        let old = q.begin().unwrap().speech;
+        let work = old.cancellable(std::future::pending());
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+        q.skip();
+        assert!(matches!(
+            futures_util::poll!(&mut work),
+            std::task::Poll::Ready(Err(()))
+        ));
+        q.enqueue(&message("same-id"));
+        let fresh = q.begin().unwrap().speech;
+        assert!(!q.begin_playback(&old));
+        assert!(q.finish(&old, false).is_none());
+        assert!(q.begin_playback(&fresh));
+        assert!(q.status().is_speaking);
+        assert_eq!(q.status().skipped, 0);
+    }
+
+    #[test]
+    fn idle_skip_and_skip_in_pause_do_not_drop_next() {
+        let mut q = enabled_queue();
+        q.skip();
+        q.enqueue(&message("one"));
+        q.skip();
+        assert_eq!(q.status().queue_size, 1);
+        assert!(!q.status().is_speaking);
+        let first = q.begin().unwrap().speech;
+        assert!(q.begin_playback(&first));
+        assert!(q.finish(&first, true).is_some());
+        q.enqueue(&message("two"));
+        q.skip();
+        let second = q.begin().unwrap().speech;
+        assert!(q.begin_playback(&second));
+        assert!(!*second.cancelled.borrow());
+    }
+
+    #[test]
+    fn stop_removes_current_and_pending_without_losing_new_messages() {
+        let mut q = enabled_queue();
+        q.skipped = 4;
+        q.enqueue(&message("one"));
+        q.enqueue(&message("two"));
+        let active = q.begin().unwrap().speech;
+        let waiting = q.pending[0].speech.clone();
+        assert!(q.begin_playback(&active));
+        q.stop_all();
+        assert!(*active.cancelled.borrow());
+        assert!(*waiting.cancelled.borrow());
+        assert_eq!(q.status(), Queue::default().status());
+        q.enqueue(&message("three"));
+        q.finish(&active, false);
+        assert_eq!(q.begin().unwrap().speech.id, "three");
+    }
+
+    #[test]
+    fn disabling_cancels_audio_and_reenabling_accepts_first_message() {
+        let mut q = enabled_queue();
+        q.enqueue(&message("one"));
+        let active = q.begin().unwrap().speech;
+        q.begin_playback(&active);
+        q.enqueue(&message("two"));
+        q.set_settings(TtsSettings::default());
+        assert!(*active.cancelled.borrow());
+        assert_eq!(q.status().queue_size, 0);
+        assert!(!q.enqueue(&message("disabled")));
+        q.set_settings(enabled_queue().settings);
+        assert!(q.enqueue(&message("three")));
+        assert!(!*q.begin().unwrap().speech.cancelled.borrow());
+    }
+
+    #[test]
+    fn redelivery_does_not_duplicate_current_or_evict_another_message() {
+        let mut q = enabled_queue();
+        q.settings.max_queue_size = 1;
+        assert!(q.enqueue(&message("one")));
+        let _active = q.begin().unwrap();
+        assert!(q.enqueue(&message("two")));
+        assert!(!q.enqueue(&message("one")));
+        assert!(!q.enqueue(&message("two")));
+        assert_eq!(q.pending.front().unwrap().speech.id, "two");
+        assert_eq!(q.status().skipped, 0);
+    }
+
+    #[test]
+    fn early_and_repeated_delivery_after_deletion_stays_silent() {
+        let mut q = enabled_queue();
+        q.delete_message("twitch", "#CHANNEL", "before");
+        assert!(!q.enqueue(&message("before")));
+        assert!(q.enqueue(&message("after")));
+        q.delete_message("twitch", "channel", "after");
+        assert!(!q.enqueue(&message("after")));
+        assert!(q.pending.is_empty());
+        assert!(q.enqueue(&ChatMessage {
+            platform: Platform::Kick,
+            ..message("after")
+        }));
+    }
+
+    #[test]
+    fn moderation_is_scoped_to_the_channel_and_platform() {
+        let mut q = enabled_queue();
+        q.enqueue(&message("target"));
+        q.enqueue(&message("same-user"));
+        q.enqueue(&ChatMessage {
+            username: "other".into(),
+            ..message("other-user")
+        });
+        q.enqueue(&ChatMessage {
+            platform: Platform::Kick,
+            ..message("target")
+        });
+        q.enqueue(&ChatMessage {
+            channel: "other".into(),
+            ..message("target")
+        });
+        let active = q.begin().unwrap().speech;
+        assert!(q.begin_playback(&active));
+        q.cancel_matching(|s| s.in_channel("twitch", "#CHANNEL") && s.id == "target");
+        assert!(*active.cancelled.borrow());
+        assert_eq!(q.pending.len(), 4);
+        q.cancel_matching(|s| s.in_channel("twitch", "channel") && s.username == "user");
+        assert!(!q.enqueue(&message("same-user")));
+        assert_eq!(q.pending.len(), 3);
+        assert_eq!(q.pending[0].speech.id, "other-user");
+        q.cancel_matching(|s| s.in_channel("twitch", "channel"));
+        assert_eq!(q.pending.len(), 2);
+        assert!(q.pending[0].speech.in_channel("kick", "channel"));
+        assert!(q.pending[1].speech.in_channel("twitch", "other"));
+    }
+
+    #[test]
+    fn overflow_cancels_oldest_waiting_message_only() {
+        let mut q = enabled_queue();
+        q.settings.max_queue_size = 1;
+        q.enqueue(&message("one"));
+        let active = q.begin().unwrap().speech;
+        q.enqueue(&message("two"));
+        let oldest = q.pending[0].speech.clone();
+        q.enqueue(&message("three"));
+        assert!(!*active.cancelled.borrow());
+        assert!(*oldest.cancelled.borrow());
+        assert_eq!(q.pending[0].speech.id, "three");
+        assert_eq!(q.status().skipped, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_audio_channel_resets_status_and_accepts_more_messages() {
+        let mut q = enabled_queue();
+        q.enqueue(&message("one"));
+        let first = q.begin().unwrap().speech;
+        assert!(q.begin_playback(&first));
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        let played = play(&tx, &first, vec![]).await;
+        assert!(!played);
+        q.finish(&first, played);
+        assert!(!q.status().is_speaking);
+        assert_eq!(q.status().skipped, 1);
+        assert!(q.enqueue(&message("two")));
+        assert_eq!(q.begin().unwrap().speech.id, "two");
+    }
 }

@@ -13,6 +13,7 @@ export interface I18nStrings {
   minimize: string;
   close: string;
   clearChat: string;
+  clearChatHint: string;
 
   // Settings sections
   langSection: string;
@@ -128,13 +129,18 @@ export interface I18nStrings {
   authorizing: string;
   connecting: string;
   connectingTo: string;
+  reconnectingTo: string;
+  cancelConnection: string;
   msgCount: string;
   logout: string;
   loginTwitch: string;
   ttsQueue: string;
   ttsSkip: string;
+  ttsSkipHint: string;
   ttsClear: string;
+  ttsClearHint: string;
   ttsCleared: string;
+  ttsCommandError: string;
   ttsSkipped: string;
   ttsSkippedHint: string;
 
@@ -169,6 +175,7 @@ const ru: I18nStrings = {
   minimize: "Свернуть",
   close: "Закрыть",
   clearChat: "Очистить чат",
+  clearChatHint: "Скрыть сообщения в приложении и OBS. Озвучка продолжится.",
 
   langSection: "Язык / Language",
   appearance: "Внешний вид",
@@ -273,15 +280,20 @@ const ru: I18nStrings = {
   authorizing: "Авторизация... откроется браузер",
   connecting: "Подключение...",
   connectingTo: "Подключение к",
+  reconnectingTo: "Переподключение к",
+  cancelConnection: "Отменить подключение",
   msgCount: "сообщ.",
   logout: "Выйти",
   loginTwitch: "🔗 Войти через Twitch",
   ttsQueue: "В очереди",
   ttsSkip: "⏭ Пропустить",
-  ttsClear: "🗑 Очистить",
-  ttsCleared: "✓ Очищено",
+  ttsSkipHint: "Прервать текущую фразу и перейти к следующей",
+  ttsClear: "■ Остановить всё",
+  ttsClearHint: "Прервать озвучку, очистить очередь и сбросить счётчик пропусков. Новые сообщения будут озвучиваться.",
+  ttsCleared: "✓ Остановлено",
+  ttsCommandError: "Не удалось выполнить команду озвучки",
   ttsSkipped: "пропущено",
-  ttsSkippedHint: "Очередь переполнялась или были ошибки синтеза. Сбрасывается кнопкой Очистить",
+  ttsSkippedHint: "Переполнение очереди или ошибки синтеза. Кнопка «Остановить всё» сбрасывает счётчик.",
 
   twitchPlaceholder: "twitch.tv/channel или имя",
   kickPlaceholder: "kick.com/channel или имя",
@@ -310,6 +322,7 @@ const en: I18nStrings = {
   minimize: "Minimize",
   close: "Close",
   clearChat: "Clear chat",
+  clearChatHint: "Clear messages in the app and OBS. Speech will continue.",
 
   langSection: "Language",
   appearance: "Appearance",
@@ -414,15 +427,20 @@ const en: I18nStrings = {
   authorizing: "Authorizing... browser will open",
   connecting: "Connecting...",
   connectingTo: "Connecting to",
+  reconnectingTo: "Reconnecting to",
+  cancelConnection: "Cancel connection",
   msgCount: "msgs",
   logout: "Logout",
   loginTwitch: "🔗 Login with Twitch",
   ttsQueue: "Queue",
   ttsSkip: "⏭ Skip",
-  ttsClear: "🗑 Clear",
-  ttsCleared: "✓ Cleared",
+  ttsSkipHint: "Stop the current message and move to the next one",
+  ttsClear: "■ Stop all",
+  ttsClearHint: "Stop speech, clear the queue and reset the skip counter. New messages will still be read aloud.",
+  ttsCleared: "✓ Stopped",
+  ttsCommandError: "Could not run the speech command",
   ttsSkipped: "skipped",
-  ttsSkippedHint: "Queue overflowed or synthesis failed. Reset with the Clear button",
+  ttsSkippedHint: "Queue overflow or speech synthesis errors. Stop all resets the counter.",
 
   twitchPlaceholder: "twitch.tv/channel or name",
   kickPlaceholder: "kick.com/channel or name",

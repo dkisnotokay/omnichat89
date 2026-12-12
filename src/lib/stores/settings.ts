@@ -197,15 +197,24 @@ export async function initSettingsSync(): Promise<void> {
     _syncing = false;
   });
 
-  // 3. Отправлять изменения в Rust при каждом обновлении (с debounce)
+  // 3. Ползунки сохраняем с задержкой, переключение озвучки — сразу.
+  let ttsEnabled: boolean | undefined;
   settings.subscribe((s) => {
-    if (!_syncing && _initialized) {
-      if (_saveTimer) clearTimeout(_saveTimer);
-      _saveTimer = setTimeout(() => {
-        invoke("save_settings", { newSettings: s }).catch((e) => {
-          console.error("Failed to save settings:", e);
-        });
-      }, 300);
+    const toggled = ttsEnabled !== undefined && s.ttsEnabled !== ttsEnabled;
+    ttsEnabled = s.ttsEnabled;
+    if (_syncing || !_initialized) return;
+    if (_saveTimer) clearTimeout(_saveTimer);
+    const save = () => {
+      _saveTimer = null;
+      // Трей или второе окно могли выключить речь, пока ожидал таймер.
+      invoke("save_settings", { newSettings: { ...s, ttsEnabled } }).catch((e) => {
+        console.error("Failed to save settings:", e);
+      });
+    };
+    if (toggled) {
+      save();
+    } else {
+      _saveTimer = setTimeout(save, 300);
     }
   });
 }

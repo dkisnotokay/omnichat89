@@ -41,6 +41,9 @@ export interface ChatMessage {
   reply_to: string | null;
   /** Текст сообщения, на которое отвечают */
   reply_text: string | null;
+  /** ID родительского сообщения и логин его автора для модерации цитат */
+  reply_id: string | null;
+  reply_username: string | null;
   /** Тип системного события (null для обычных сообщений) */
   event_type: string | null;
   /** Системный текст события */

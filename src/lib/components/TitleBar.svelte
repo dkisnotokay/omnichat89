@@ -81,7 +81,7 @@
     <button
       class="settings-btn"
       onclick={() => clearAllMessages()}
-      title={t.clearChat}
+      title={t.clearChatHint}
     >
       🗑 {t.clearChat}
     </button>

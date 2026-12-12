@@ -8,16 +8,17 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use log::{error, info, warn};
 use tauri::Emitter;
 use tokio::sync::Mutex;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::message::{Badge, ChatMessage, EmoteRef, Platform};
+use super::message::{Badge, ChatMessage, EmoteRef, Moderation, Platform};
+use super::{send_frame, Heartbeat};
 use tauri::Manager;
 
 /// URL Twitch IRC WebSocket сервера.
@@ -76,180 +77,150 @@ pub async fn connect_and_listen(
     // Валидация имени канала: только a-z, 0-9, _ (до 25 символов)
     if channel_lower.is_empty()
         || channel_lower.len() > 25
-        || !channel_lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !channel_lower
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
-        error!("Невалидное имя канала Twitch: '{}'", channel_lower);
-        let _ = app_handle.emit("chat-error", format!("Невалидное имя канала: '{}'", channel_lower));
+        error!("Невалидное имя канала Twitch");
+        let _ = app_handle.emit(
+            "chat-error",
+            format!("Невалидное имя канала: '{}'", channel_lower),
+        );
         return;
     }
 
-    info!("Подключение к Twitch каналу: #{}", channel_lower);
-
-    // Подключаемся к WebSocket
-    let ws_stream = match connect_async(TWITCH_IRC_URL).await {
-        Ok((stream, _)) => {
-            info!("WebSocket подключен к Twitch IRC");
-            stream
-        }
-        Err(e) => {
-            error!("Ошибка подключения к Twitch IRC: {}", e);
-            let _ = app_handle.emit("chat-error", format!("Ошибка подключения: {}", e));
-            return;
-        }
-    };
-
-    let (mut write, mut read) = ws_stream.split();
-
-    // Запрашиваем теги IRC v3 (цвета, бейджи, эмоуты)
-    let cap_msg = Message::Text("CAP REQ :twitch.tv/tags twitch.tv/commands\r\n".into());
-    if let Err(e) = write.send(cap_msg).await {
-        error!("Ошибка отправки CAP REQ: {}", e);
-        return;
-    }
-
-    // Авторизация: OAuth токен или анонимный логин
-    if let (Some(token), Some(login)) = (&auth_token, &user_login) {
-        info!("Авторизованное подключение: {}", login);
-        let pass_msg = Message::Text(format!("PASS oauth:{}\r\n", token).into());
-        if let Err(e) = write.send(pass_msg).await {
-            error!("Ошибка отправки PASS: {}", e);
-            return;
-        }
-        let nick_msg = Message::Text(format!("NICK {}\r\n", login).into());
-        if let Err(e) = write.send(nick_msg).await {
-            error!("Ошибка отправки NICK: {}", e);
-            return;
-        }
-    } else {
-        info!("Анонимное подключение (justinfan)");
-        let nick_msg = Message::Text("NICK justinfan12345\r\n".into());
-        if let Err(e) = write.send(nick_msg).await {
-            error!("Ошибка отправки NICK: {}", e);
-            return;
-        }
-    }
-
-    // Присоединяемся к каналу
-    let join_msg = Message::Text(format!("JOIN #{}\r\n", channel_lower).into());
-    if let Err(e) = write.send(join_msg).await {
-        error!("Ошибка отправки JOIN: {}", e);
-        return;
-    }
-
-    // Ждём ROOMSTATE — Twitch отправляет его только для существующих каналов.
-    // Если за 5 сек не получили — канал не существует.
-    info!("Ожидание ROOMSTATE от #{}", channel_lower);
-    let roomstate_timeout = tokio::time::sleep(std::time::Duration::from_secs(5));
-    tokio::pin!(roomstate_timeout);
-    let mut got_roomstate = false;
-
-    loop {
-        tokio::select! {
-            msg = read.next() => {
-                match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        for line in text.lines() {
-                            if line.starts_with("PING") {
-                                let pong = Message::Text("PONG :tmi.twitch.tv\r\n".into());
-                                let _ = write.send(pong).await;
-                            } else if line.contains("ROOMSTATE") {
-                                info!("ROOMSTATE получен для #{}", channel_lower);
-                                got_roomstate = true;
-                            }
-                        }
-                        if got_roomstate {
-                            break;
-                        }
-                    }
-                    Some(Err(e)) => {
-                        error!("Ошибка чтения WebSocket при ожидании ROOMSTATE: {}", e);
-                        let _ = app_handle.emit("chat-error", format!("Ошибка: {}", e));
-                        return;
-                    }
-                    None => {
-                        error!("Twitch IRC поток завершился при ожидании ROOMSTATE");
-                        let _ = app_handle.emit("chat-error", "Соединение прервано");
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            _ = &mut roomstate_timeout => {
-                warn!("Таймаут ROOMSTATE для #{} — канал не существует", channel_lower);
-                let _ = app_handle.emit(
-                    "chat-error",
-                    format!("Канал '{}' не найден на Twitch", channel_lower),
-                );
+    info!("Подключение к Twitch IRC");
+    let ws_stream =
+        match tokio::time::timeout(Duration::from_secs(15), connect_async(TWITCH_IRC_URL)).await {
+            Ok(Ok((stream, _))) => stream,
+            Ok(Err(_)) => {
+                error!("Ошибка подключения к Twitch IRC");
+                let _ = app_handle.emit("chat-error", "Ошибка подключения к Twitch IRC");
                 return;
             }
+            Err(_) => {
+                warn!("Таймаут подключения к Twitch IRC");
+                let _ = app_handle.emit("chat-error", "Таймаут подключения к Twitch IRC");
+                return;
+            }
+        };
+    let (mut write, mut read) = ws_stream.split();
+
+    let mut commands = vec!["CAP REQ :twitch.tv/tags twitch.tv/commands\r\n".to_string()];
+    if let (Some(token), Some(login)) = (&auth_token, &user_login) {
+        commands.push(format!("PASS oauth:{token}\r\n"));
+        commands.push(format!("NICK {login}\r\n"));
+    } else {
+        commands.push("NICK justinfan12345\r\n".to_string());
+    }
+    commands.push(format!("JOIN #{channel_lower}\r\n"));
+    for command in commands {
+        if !send_frame(&mut write, Message::Text(command.into())).await {
+            warn!("Twitch IRC: обрыв при отправке команд подключения");
+            let _ = app_handle.emit("chat-error", "Не удалось подключиться к чату Twitch");
+            return;
         }
     }
 
-    // Уведомляем frontend о подключении
-    let _ = app_handle.emit("chat-connected", &channel_lower);
-    info!("Присоединились к каналу #{}", channel_lower);
+    // Сеть может оборваться ещё до ROOMSTATE. Таймаут не доказывает отсутствие канала.
+    let roomstate_timeout = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(roomstate_timeout);
+    let mut connected = false;
+    // Twitch присылает PING примерно раз в пять минут. После шести минут
+    // полной тишины дополнительно проверяем транспорт перед переподключением.
+    let mut heartbeat = Heartbeat::new(Duration::from_secs(360));
 
-    // Основной цикл чтения сообщений
-    loop {
-        // Проверяем флаг остановки (AtomicBool — без блокировки)
+    'listen: loop {
         if should_stop.load(Ordering::Relaxed) {
-            info!("Остановка чтения чата по запросу");
             break;
         }
 
         tokio::select! {
+            _ = &mut roomstate_timeout, if !connected => {
+                warn!("Twitch IRC: таймаут ожидания ROOMSTATE");
+                let _ = app_handle.emit("chat-error", "Twitch не подтвердил подключение к каналу");
+                return;
+            }
             msg = read.next() => {
+                heartbeat.received();
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        // Обрабатываем каждую строку IRC (может быть несколько в одном сообщении)
                         for line in text.lines() {
-                            if line.starts_with("PING") {
-                                // Отвечаем на PING для поддержания соединения
-                                let pong = Message::Text("PONG :tmi.twitch.tv\r\n".into());
-                                let _ = write.send(pong).await;
-                            } else if line.contains("PRIVMSG") {
-                                // Парсим сообщение чата
-                                if let Some(chat_msg) = parse_privmsg(line, &channel_lower) {
-                                    dispatch_chat_message(&app_handle, &chat_msg).await;
+                            // Один кадр может содержать ROOMSTATE и первые сообщения чата.
+                            let (command, args) = irc_command(line);
+                            match command {
+                                "PING" => {
+                                    let pong = Message::Text("PONG :tmi.twitch.tv\r\n".into());
+                                    if !send_frame(&mut write, pong).await {
+                                        warn!("Twitch IRC: обрыв при отправке PONG");
+                                        break 'listen;
+                                    }
                                 }
-                            } else if line.contains("USERNOTICE") {
-                                // Системные события: подписки, рейды, подарки и т.д.
-                                let lang = get_language(&app_handle);
-                                if let Some(chat_msg) = parse_usernotice(line, &channel_lower, &lang) {
-                                    dispatch_chat_message(&app_handle, &chat_msg).await;
+                                "RECONNECT" => {
+                                    warn!("Twitch IRC запросил переподключение");
+                                    break 'listen;
                                 }
-                            } else if line.contains("CLEARCHAT") {
-                                // Модерация: очистка сообщений пользователя или всего чата
-                                handle_clearchat(line, &app_handle);
-                            } else if line.contains("CLEARMSG") {
-                                // Модерация: удаление конкретного сообщения
-                                handle_clearmsg(line, &app_handle);
+                                "ROOMSTATE" if !connected && args.trim_start_matches('#').eq_ignore_ascii_case(&channel_lower) => {
+                                    connected = true;
+                                    let _ = app_handle.emit("chat-connected", &channel_lower);
+                                }
+                                _ if !connected => {}
+                                "PRIVMSG" => {
+                                    if let Some(msg) = parse_privmsg(line, &channel_lower) {
+                                        dispatch_chat_message(&app_handle, &msg).await;
+                                    }
+                                }
+                                "USERNOTICE" => {
+                                    let lang = get_language(&app_handle);
+                                    if let Some(msg) = parse_usernotice(line, &channel_lower, &lang) {
+                                        dispatch_chat_message(&app_handle, &msg).await;
+                                    }
+                                }
+                                "CLEARCHAT" | "CLEARMSG" => {
+                                    if let Some(action) = parse_moderation(line, &channel_lower) {
+                                        action.apply(&app_handle, "twitch", &channel_lower);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
-                    Some(Ok(Message::Close(_))) => {
-                        warn!("Twitch IRC соединение закрыто сервером");
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        warn!("Обрыв соединения Twitch IRC");
                         break;
                     }
-                    Some(Err(e)) => {
-                        error!("Ошибка чтения WebSocket: {}", e);
-                        break;
-                    }
-                    None => {
-                        warn!("Twitch IRC поток завершился");
-                        break;
-                    }
-                    _ => {} // Игнорируем Binary, Ping, Pong, Frame
+                    _ => {}
                 }
             }
-            // Таймаут 1 секунда для проверки флага остановки
-            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                if !heartbeat.alive(&mut write).await {
+                    warn!("Twitch IRC: таймаут ответа на WebSocket Ping");
+                    break;
+                }
+            }
         }
     }
 
-    // Уведомляем frontend об отключении
-    let _ = app_handle.emit("chat-disconnected", &channel_lower);
-    info!("Отключились от канала #{}", channel_lower);
+    if connected || should_stop.load(Ordering::Relaxed) {
+        let _ = app_handle.emit("chat-disconnected", &channel_lower);
+    } else {
+        let _ = app_handle.emit("chat-error", "Соединение с Twitch прервано");
+    }
+}
+
+/// Команда идёт после необязательных тегов и префикса. Её имя также
+/// может встретиться в тексте сообщения или в тегах, например у CLEARMSG.
+fn irc_command(raw: &str) -> (&str, &str) {
+    let mut rest = raw;
+    for marker in ['@', ':'] {
+        if rest.starts_with(marker) {
+            rest = rest
+                .split_once(' ')
+                .map_or("", |(_, tail)| tail.trim_start());
+        }
+    }
+    rest.split_once(' ')
+        .map_or((rest, ""), |(cmd, args)| (cmd, args.trim()))
 }
 
 /// Парсит IRC PRIVMSG в структуру `ChatMessage`.
@@ -288,12 +259,13 @@ fn parse_privmsg(raw: &str, channel: &str) -> Option<ChatMessage> {
     let raw_message = after_privmsg[msg_start..].trim_end().to_string();
 
     // Обработка /me (ACTION): IRC отправляет как \x01ACTION текст\x01
-    let (message, is_action) = if raw_message.starts_with("\x01ACTION ") && raw_message.ends_with('\x01') {
-        let text = raw_message[8..raw_message.len() - 1].to_string();
-        (text, true)
-    } else {
-        (raw_message, false)
-    };
+    let (message, is_action) =
+        if raw_message.starts_with("\x01ACTION ") && raw_message.ends_with('\x01') {
+            let text = raw_message[8..raw_message.len() - 1].to_string();
+            (text, true)
+        } else {
+            (raw_message, false)
+        };
 
     // Парсим теги IRC
     let tags = parse_tags(tags_str);
@@ -306,10 +278,13 @@ fn parse_privmsg(raw: &str, channel: &str) -> Option<ChatMessage> {
         .unwrap_or_else(|| username.to_string());
 
     // Извлекаем цвет ника
-    let color = tags
-        .iter()
-        .find(|(k, _)| *k == "color")
-        .and_then(|(_, v)| if v.is_empty() { None } else { Some(v.to_string()) });
+    let color = tags.iter().find(|(k, _)| *k == "color").and_then(|(_, v)| {
+        if v.is_empty() {
+            None
+        } else {
+            Some(v.to_string())
+        }
+    });
 
     // Извлекаем бейджи
     let badges = parse_badges(&tags);
@@ -342,12 +317,24 @@ fn parse_privmsg(raw: &str, channel: &str) -> Option<ChatMessage> {
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     // Извлекаем данные ответа (reply)
-    // Twitch IRC теги: reply-parent-display-name, reply-parent-msg-body
+    let reply_id = tags
+        .iter()
+        .find(|(k, _)| *k == "reply-parent-msg-id")
+        .map(|(_, v)| v.to_string())
+        .filter(|v| !v.is_empty());
     let reply_to = tags
         .iter()
         .find(|(k, _)| *k == "reply-parent-display-name")
         .map(|(_, v)| v.to_string())
         .filter(|v| !v.is_empty());
+
+    let reply_username = tags
+        .iter()
+        .find(|(k, _)| *k == "reply-parent-user-login")
+        .map(|(_, v)| *v)
+        .filter(|v| !v.is_empty())
+        .or(reply_to.as_deref())
+        .map(str::to_lowercase);
 
     let reply_text = tags
         .iter()
@@ -379,7 +366,7 @@ fn parse_privmsg(raw: &str, channel: &str) -> Option<ChatMessage> {
     Some(ChatMessage {
         id,
         platform: Platform::Twitch,
-        username: username.to_string(),
+        username: username.to_lowercase(),
         display_name,
         color,
         badges,
@@ -389,6 +376,8 @@ fn parse_privmsg(raw: &str, channel: &str) -> Option<ChatMessage> {
         channel: channel.to_string(),
         reply_to,
         reply_text,
+        reply_id,
+        reply_username,
         event_type,
         system_message: None,
     })
@@ -414,6 +403,8 @@ fn parse_tags(tags_str: &str) -> Vec<(&str, &str)> {
 
 /// Отправляет ChatMessage во frontend, OBS overlay (с resolved badge URLs) и TTS.
 async fn dispatch_chat_message(app_handle: &tauri::AppHandle, chat_msg: &ChatMessage) {
+    // Удаление из интерфейса уже должно видеть запись, даже пока OBS ждёт бейджи.
+    crate::tts::try_enqueue(app_handle, chat_msg);
     let _ = app_handle.emit("chat-message", chat_msg);
     // Отправляем в OBS overlay через broadcast (с resolved badge URLs)
     if let Some(overlay) = app_handle.try_state::<crate::overlay::OverlayState>() {
@@ -431,7 +422,6 @@ async fn dispatch_chat_message(app_handle: &tauri::AppHandle, chat_msg: &ChatMes
         }
         let _ = overlay.chat_tx.send(msg_for_overlay);
     }
-    crate::tts::try_enqueue(app_handle, chat_msg);
 }
 
 /// Получает текущий язык из настроек приложения.
@@ -439,7 +429,11 @@ fn get_language(app_handle: &tauri::AppHandle) -> String {
     app_handle
         .try_state::<crate::config::ConfigState>()
         .and_then(|config_state| {
-            config_state.settings.try_lock().ok().map(|s| s.language.clone())
+            config_state
+                .settings
+                .try_lock()
+                .ok()
+                .map(|s| s.language.clone())
         })
         .unwrap_or_else(|| "ru".to_string())
 }
@@ -473,7 +467,7 @@ fn parse_usernotice(raw: &str, channel: &str, lang: &str) -> Option<ChatMessage>
         _ => return None, // Неизвестный USERNOTICE, пропускаем
     };
 
-    info!("USERNOTICE: {} в #{}", event_type, channel);
+    info!("Twitch: USERNOTICE {}", event_type);
 
     // Системный текст (локализованный)
     let system_message = build_system_message(&tags, msg_id, lang);
@@ -491,10 +485,13 @@ fn parse_usernotice(raw: &str, channel: &str, lang: &str) -> Option<ChatMessage>
         .map(|(_, v)| v.to_string())
         .unwrap_or_else(|| username.clone());
 
-    let color = tags
-        .iter()
-        .find(|(k, _)| *k == "color")
-        .and_then(|(_, v)| if v.is_empty() { None } else { Some(v.to_string()) });
+    let color = tags.iter().find(|(k, _)| *k == "color").and_then(|(_, v)| {
+        if v.is_empty() {
+            None
+        } else {
+            Some(v.to_string())
+        }
+    });
 
     let badges = parse_badges(&tags);
 
@@ -505,9 +502,9 @@ fn parse_usernotice(raw: &str, channel: &str, lang: &str) -> Option<ChatMessage>
             let after = &rest[idx..];
             // Находим #channel, потом ищем : после него
             after.find('#').and_then(|hash_idx| {
-                after[hash_idx..].find(':').map(|colon_idx| {
-                    after[hash_idx + colon_idx + 1..].trim_end().to_string()
-                })
+                after[hash_idx..]
+                    .find(':')
+                    .map(|colon_idx| after[hash_idx + colon_idx + 1..].trim_end().to_string())
             })
         })
         .filter(|s| !s.is_empty());
@@ -548,6 +545,8 @@ fn parse_usernotice(raw: &str, channel: &str, lang: &str) -> Option<ChatMessage>
         channel: channel.to_string(),
         reply_to: None,
         reply_text: None,
+        reply_id: None,
+        reply_username: None,
         event_type: Some(event_type),
         system_message,
     })
@@ -609,15 +608,9 @@ fn build_system_message(tags: &[(&str, &str)], msg_id: &str, lang: &str) -> Opti
                 .map(|(_, v)| *v)
                 .unwrap_or("???");
             if is_ru {
-                Some(format!(
-                    "{} подарил подписку {}!",
-                    display_name, recipient
-                ))
+                Some(format!("{} подарил подписку {}!", display_name, recipient))
             } else {
-                Some(format!(
-                    "{} gifted a sub to {}!",
-                    display_name, recipient
-                ))
+                Some(format!("{} gifted a sub to {}!", display_name, recipient))
             }
         }
         "submysterygift" => {
@@ -651,10 +644,7 @@ fn build_system_message(tags: &[(&str, &str)], msg_id: &str, lang: &str) -> Opti
                     super::plural_ru(viewers, "зрителем", "зрителями", "зрителями")
                 ))
             } else {
-                Some(format!(
-                    "{} raided with {} viewers!",
-                    display_name, viewers
-                ))
+                Some(format!("{} raided with {} viewers!", display_name, viewers))
             }
         }
         "announcement" => {
@@ -864,60 +854,37 @@ fn parse_gifs(tags: &[(&str, &str)], message: &str) -> Vec<EmoteRef> {
     result
 }
 
-/// Обрабатывает IRC CLEARCHAT — бан/таймаут пользователя или очистка всего чата.
-///
-/// Форматы:
-/// - `@... :tmi.twitch.tv CLEARCHAT #channel :username` — очистка сообщений пользователя
-/// - `@... :tmi.twitch.tv CLEARCHAT #channel` — очистка всего чата
-///
-/// Тег `target-user-id` присутствует при удалении конкретного пользователя.
-fn handle_clearchat(raw: &str, app_handle: &tauri::AppHandle) {
-    // Парсим теги
-    let tags_str = if raw.starts_with('@') {
-        raw.find(' ').map(|i| &raw[1..i]).unwrap_or("")
-    } else {
-        ""
-    };
-    let tags = parse_tags(tags_str);
-
-    // Извлекаем target username (после последнего ':')
-    let target_user = raw
-        .rfind(':')
-        .and_then(|i| {
-            let user = raw[i + 1..].trim();
-            // Убеждаемся что это не часть prefix (:tmi.twitch.tv)
-            if user.contains('.') || user.is_empty() {
+/// Удаление сообщения, таймаут/бан автора или очистка конкретного канала.
+fn parse_moderation(raw: &str, channel: &str) -> Option<Moderation> {
+    let (command, args) = irc_command(raw);
+    let (target, user) = args.split_once(' ').unwrap_or((args, ""));
+    if !target.strip_prefix('#')?.eq_ignore_ascii_case(channel) {
+        return None;
+    }
+    let tags = raw
+        .strip_prefix('@')
+        .and_then(|s| s.split_once(' '))
+        .map_or("", |(tags, _)| tags);
+    match command {
+        "CLEARMSG" => parse_tags(tags)
+            .into_iter()
+            .find(|(key, value)| *key == "target-msg-id" && !value.is_empty())
+            .map(|(_, id)| Moderation::Message(id.to_string())),
+        "CLEARCHAT" => {
+            let name = user.trim().trim_start_matches(':').trim();
+            if !name.is_empty() {
+                Some(Moderation::User(name.to_lowercase()))
+            } else if parse_tags(tags)
+                .iter()
+                .any(|(key, _)| *key == "target-user-id")
+            {
+                // Неполное событие бана не должно очищать весь канал.
                 None
             } else {
-                Some(user.to_string())
+                Some(Moderation::Channel)
             }
-        });
-
-    // ban-duration тег: если 0 или отсутствует — перманентный бан
-    let _ban_duration = tags
-        .iter()
-        .find(|(k, _)| *k == "ban-duration")
-        .and_then(|(_, v)| v.parse::<u64>().ok());
-
-    if let Some(username) = target_user {
-        // Удаление сообщений конкретного пользователя (только Twitch)
-        info!("CLEARCHAT: удаление сообщений пользователя {}", username);
-        let _ = app_handle.emit(
-            "chat-user-cleared",
-            serde_json::json!({ "platform": "twitch", "username": username }),
-        );
-        // Отправляем в OBS overlay
-        if let Some(overlay) = app_handle.try_state::<crate::overlay::OverlayState>() {
-            let _ = overlay.command_tx.send(format!("clear_user:twitch:{}", username));
         }
-    } else {
-        // Очистка всего чата — только сообщения Twitch (Kick не трогаем)
-        info!("CLEARCHAT: полная очистка чата Twitch");
-        let _ = app_handle.emit("chat-cleared", "twitch");
-        // Отправляем в OBS overlay
-        if let Some(overlay) = app_handle.try_state::<crate::overlay::OverlayState>() {
-            let _ = overlay.command_tx.send("clear:twitch".to_string());
-        }
+        _ => None,
     }
 }
 
@@ -938,7 +905,11 @@ mod tests {
         let gif = &msg.emotes[0];
         assert!(gif.is_gif, "помечен как GIF");
         assert_eq!(gif.id, "joSNxeswxuc74Juo8X");
-        assert!(gif.url.starts_with("https://media4.giphy.com/"), "url: {}", gif.url);
+        assert!(
+            gif.url.starts_with("https://media4.giphy.com/"),
+            "url: {}",
+            gif.url
+        );
         // URL не должен обрезаться по '&' из query-строки
         assert!(gif.url.contains("ct=g"), "URL обрезан: {}", gif.url);
         assert_eq!((gif.start, gif.end), (0, 33));
@@ -977,10 +948,7 @@ mod tests {
             "gifs=0-3|abc|ftp://evil/x.gif",
             "gifs=garbage",
         ] {
-            let line = format!(
-                "@{} :u!u@u.tmi.twitch.tv PRIVMSG #c :short",
-                bad
-            );
+            let line = format!("@{} :u!u@u.tmi.twitch.tv PRIVMSG #c :short", bad);
             let msg = parse_privmsg(&line, "c").expect("парсится");
             assert!(msg.emotes.is_empty(), "не должно быть GIF для: {}", bad);
         }
@@ -994,6 +962,54 @@ mod tests {
         assert_eq!(msg.emotes.len(), 2);
         assert!(!msg.emotes[0].is_gif && msg.emotes[0].start == 0);
         assert!(msg.emotes[1].is_gif && msg.emotes[1].start == 6);
+    }
+
+    #[test]
+    fn distinguishes_commands_from_tags_and_deleted_text() {
+        let deleted = "@target-msg-id=42 :tmi.twitch.tv CLEARMSG #room :PRIVMSG CLEARCHAT";
+        assert_eq!(irc_command(deleted).0, "CLEARMSG");
+        assert_eq!(
+            parse_moderation(deleted, "room"),
+            Some(Moderation::Message("42".into()))
+        );
+        assert_eq!(parse_moderation(deleted, "other"), None);
+        let message = "@reply-parent-msg-body=CLEARCHAT :u!u@host PRIVMSG #room :CLEARMSG";
+        assert_eq!(irc_command(message).0, "PRIVMSG");
+        assert_eq!(parse_moderation(message, "room"), None);
+        assert_eq!(irc_command("PING :tmi.twitch.tv").0, "PING");
+        assert_eq!(irc_command(":tmi.twitch.tv RECONNECT").0, "RECONNECT");
+    }
+
+    #[test]
+    fn distinguishes_user_timeout_from_full_clear() {
+        let ban = "@target-user-id=3;ban-duration=60 :tmi.twitch.tv CLEARCHAT #room :User";
+        assert_eq!(
+            parse_moderation(ban, "room"),
+            Some(Moderation::User("user".into()))
+        );
+        assert_eq!(
+            parse_moderation("@target-user-id=3 :tmi.twitch.tv CLEARCHAT #room", "room"),
+            None
+        );
+        assert_eq!(
+            parse_moderation(":tmi.twitch.tv CLEARCHAT #room", "room"),
+            Some(Moderation::Channel)
+        );
+        assert_eq!(
+            parse_moderation(":tmi.twitch.tv CLEARMSG #room :oops", "room"),
+            None
+        );
+    }
+
+    #[test]
+    fn retains_reply_id_and_login_for_moderation() {
+        let line = "@id=42;reply-parent-msg-id=41;reply-parent-user-login=Original;reply-parent-display-name=Автор;reply-parent-msg-body=текст :Reply!u@host PRIVMSG #room :ответ";
+        let msg = parse_privmsg(line, "room").unwrap();
+        assert_eq!(msg.username, "reply");
+        assert_eq!(msg.id, "42");
+        assert_eq!(msg.reply_to.as_deref(), Some("Автор"));
+        assert_eq!(msg.reply_id.as_deref(), Some("41"));
+        assert_eq!(msg.reply_username.as_deref(), Some("original"));
     }
 
     /// Ручная сетевая проверка анонимного подключения к Twitch IRC:
@@ -1036,19 +1052,14 @@ mod tests {
                 msg = read.next() => match msg {
                     Some(Ok(Message::Text(text))) => {
                         for line in text.lines() {
-                            if line.starts_with("PING") {
-                                let _ = write.send(Message::Text("PONG :tmi.twitch.tv\r\n".into())).await;
-                            } else if line.contains("ROOMSTATE") {
-                                got_roomstate = true;
-                            } else if line.contains("PRIVMSG") {
-                                if let Some(m) = parse_privmsg(line, &channel) {
-                                    if privmsg_count < 3 {
-                                        println!("  msg: {}: {}", m.display_name, m.message);
-                                    }
-                                    privmsg_count += 1;
+                            match irc_command(line).0 {
+                                "PING" => {
+                                    let _ = write.send(Message::Text("PONG :tmi.twitch.tv\r\n".into())).await;
                                 }
-                            } else if line.contains("NOTICE") || line.contains("Login authentication failed") {
-                                println!("  NOTICE: {}", line);
+                                "ROOMSTATE" => got_roomstate = true,
+                                "PRIVMSG" if parse_privmsg(line, &channel).is_some() => privmsg_count += 1,
+                                "NOTICE" => println!("Twitch: NOTICE"),
+                                _ => {}
                             }
                         }
                     }
@@ -1060,34 +1071,12 @@ mod tests {
         }
 
         println!(
-            "twitch irc: roomstate={} parsed_privmsg={} (канал #{})",
-            got_roomstate, privmsg_count, channel
+            "twitch irc: roomstate={} parsed_privmsg={}",
+            got_roomstate, privmsg_count
         );
-        assert!(got_roomstate, "ROOMSTATE не получен — анонимный вход сломан?");
-    }
-}
-
-/// Обрабатывает IRC CLEARMSG — удаление конкретного сообщения.
-///
-/// Формат: `@login=user;target-msg-id=abc-123 :tmi.twitch.tv CLEARMSG #channel :message text`
-///
-/// Тег `target-msg-id` содержит ID удаляемого сообщения.
-fn handle_clearmsg(raw: &str, app_handle: &tauri::AppHandle) {
-    let tags_str = if raw.starts_with('@') {
-        raw.find(' ').map(|i| &raw[1..i]).unwrap_or("")
-    } else {
-        ""
-    };
-    let tags = parse_tags(tags_str);
-
-    if let Some((_, msg_id)) = tags.iter().find(|(k, _)| *k == "target-msg-id") {
-        if !msg_id.is_empty() {
-            info!("CLEARMSG: удаление сообщения {}", msg_id);
-            let _ = app_handle.emit("chat-msg-deleted", msg_id.to_string());
-            // Отправляем в OBS overlay
-            if let Some(overlay) = app_handle.try_state::<crate::overlay::OverlayState>() {
-                let _ = overlay.command_tx.send(format!("delete:{}", msg_id));
-            }
-        }
+        assert!(
+            got_roomstate,
+            "ROOMSTATE не получен — анонимный вход сломан?"
+        );
     }
 }

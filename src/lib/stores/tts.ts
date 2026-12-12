@@ -31,7 +31,7 @@ export async function ttsSkip(): Promise<void> {
   await invoke("tts_skip");
 }
 
-/** Очистить очередь TTS */
+/** Остановить синтез и проигрывание, очистить очередь и сбросить счётчик. */
 export async function ttsClearQueue(): Promise<void> {
   await invoke("tts_clear_queue");
 }

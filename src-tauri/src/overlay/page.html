@@ -402,6 +402,21 @@ body {
     return '';
   }
 
+  // События модерации и чата идут разными потоками. Сохраняем только ID.
+  var deletedIds = new Set();
+  function rememberDeleted(platform, id) {
+    if (!platform || !id) return;
+    var key = platform + ':' + id;
+    deletedIds.delete(key);
+    deletedIds.add(key);
+    if (deletedIds.size > 512) deletedIds.delete(deletedIds.values().next().value);
+  }
+
+  function messageById(platform, id) {
+    if (!id) return null;
+    return chatEl.querySelector('[data-platform="' + CSS.escape(platform) + '"][data-id="' + CSS.escape(id) + '"]');
+  }
+
   function renderMessage(msg) {
     var el = document.createElement('div');
     var cls = 'msg';
@@ -421,12 +436,17 @@ body {
     var html = '';
 
     // Баннер системного события (sub, raid, gift)
-    if (isSystem && msg.system_message) {
+    if (!msg.deleted && isSystem && msg.system_message) {
       html += '<div class="msg-system-banner">' + escapeHtml(msg.system_message) + '</div>';
     }
 
     // Reply (цитата)
-    if (msg.reply_to) {
+    var parent = messageById(msg.platform, msg.reply_id);
+    var parentDeleted = (msg.reply_id && deletedIds.has(msg.platform + ':' + msg.reply_id))
+      || (parent && parent.classList.contains('msg-deleted'));
+    if (!msg.deleted && msg.reply_to && !parentDeleted) {
+      if (msg.reply_id) el.setAttribute('data-reply-id', msg.reply_id);
+      el.setAttribute('data-reply-username', (msg.reply_username || msg.reply_to).toLowerCase());
       html += '<div class="msg-reply">' +
         '<span class="msg-reply-arrow">\u21A9</span>' +
         '<span class="msg-reply-author">' + escapeHtml(msg.reply_to) + '</span>: ' +
@@ -555,16 +575,19 @@ body {
   var sseRetry = 0;
   function connectSSE() {
     var source = new EventSource('/overlay/events' + authQuery);
+    source.onopen = function() { sseRetry = 0; };
     source.onmessage = function(e) {
-      sseRetry = 0; // Сброс backoff при успешном сообщении
       try {
-        chatEl.appendChild(renderMessage(JSON.parse(e.data)));
+        var msg = JSON.parse(e.data);
+        if (deletedIds.has(msg.platform + ':' + msg.id) || messageById(msg.platform, msg.id)) return;
+        chatEl.appendChild(renderMessage(msg));
         trimMessages();
       } catch(_) {}
     };
     source.onerror = function() {
+      source.onerror = null;
       source.close();
-      chatEl.innerHTML = '';
+      // Обрыв SSE не означает очистку чата. Явная команда clear идёт через control.
       sseRetry++;
       var delay = Math.min(3000 * Math.pow(2, sseRetry - 1), 30000);
       setTimeout(connectSSE, delay);
@@ -572,20 +595,48 @@ body {
   }
   connectSSE();
 
-  /* ═══════ Пометить сообщение как удалённое ═══════ */
+  function hideQuote(el) {
+    var quote = el.querySelector('.msg-reply');
+    if (quote) quote.remove();
+  }
+
   function markDeleted(el) {
+    rememberDeleted(el.getAttribute('data-platform'), el.getAttribute('data-id'));
     if (el.classList.contains('msg-deleted')) return;
     el.classList.add('msg-deleted');
+    hideQuote(el);
+    var banner = el.querySelector('.msg-system-banner');
+    if (banner) banner.remove();
     var textSpan = el.querySelector('.msg-text');
     if (textSpan) textSpan.textContent = '<сообщение удалено>';
   }
 
+  function hideDeletedParent(el) {
+    rememberDeleted(el.getAttribute('data-platform'), el.getAttribute('data-reply-id'));
+    hideQuote(el);
+  }
+
+  // Принимаем также старый формат без платформы (delete:id и clear_user:username).
+  function moderate(field, value) {
+    var scoped = /^(twitch|kick):(.+)$/.exec(value);
+    var platform = scoped ? '[data-platform="' + scoped[1] + '"]' : '';
+    var key = scoped ? scoped[2] : value;
+    if (!key) return;
+    if (field === 'id' && scoped) rememberDeleted(scoped[1], key);
+    var suffix = '="' + CSS.escape(field === 'username' ? key.toLowerCase() : key) + '"]';
+    chatEl.querySelectorAll(platform + '[data-' + field + suffix).forEach(markDeleted);
+    chatEl.querySelectorAll(platform + '[data-reply-' + field + suffix).forEach(hideDeletedParent);
+  }
+
   /* ═══════ SSE control (clear/delete/clear_user) с автопереподключением ═══════ */
   var ctrlRetry = 0;
+  var lastControlId = '';
   function connectControl() {
-    var ctrlSource = new EventSource('/overlay/control' + authQuery);
+    var resume = lastControlId ? '&since=' + encodeURIComponent(lastControlId) : '';
+    var ctrlSource = new EventSource('/overlay/control' + authQuery + '&v=2' + resume);
+    ctrlSource.onopen = function() { ctrlRetry = 0; };
     ctrlSource.onmessage = function(e) {
-      ctrlRetry = 0;
+      if (e.lastEventId) lastControlId = e.lastEventId;
       var cmd = e.data;
       if (cmd === 'clear') {
         // Полная ручная очистка (кнопка в приложении / выход)
@@ -594,21 +645,14 @@ body {
         // Модераторская очистка чата одной платформы (clear:twitch / clear:kick)
         var platform = cmd.substring(6);
         var pEls = chatEl.querySelectorAll('[data-platform="' + CSS.escape(platform) + '"]');
-        for (var p = 0; p < pEls.length; p++) markDeleted(pEls[p]);
+        for (var p = 0; p < pEls.length; p++) {
+          hideDeletedParent(pEls[p]);
+          markDeleted(pEls[p]);
+        }
       } else if (cmd.indexOf('delete:') === 0) {
-        var msgId = cmd.substring(7);
-        var el = chatEl.querySelector('[data-id="' + CSS.escape(msgId) + '"]');
-        if (el) markDeleted(el);
+        moderate('id', cmd.substring(7));
       } else if (cmd.indexOf('clear_user:') === 0) {
-        // Формат: clear_user:<platform>:<username>
-        var rest = cmd.substring(11);
-        var sepIdx = rest.indexOf(':');
-        var userPlatform = sepIdx > 0 ? rest.slice(0, sepIdx) : '';
-        var username = (sepIdx > 0 ? rest.slice(sepIdx + 1) : rest).toLowerCase();
-        var sel = '[data-username="' + CSS.escape(username) + '"]';
-        if (userPlatform) sel = '[data-platform="' + CSS.escape(userPlatform) + '"]' + sel;
-        var els = chatEl.querySelectorAll(sel);
-        for (var i = 0; i < els.length; i++) markDeleted(els[i]);
+        moderate('username', cmd.substring(11));
       } else if (cmd.indexOf('viewers:') === 0) {
         // Формат: viewers:<platform>:<число|null>
         var vrest = cmd.substring(8);
@@ -622,6 +666,7 @@ body {
       }
     };
     ctrlSource.onerror = function() {
+      ctrlSource.onerror = null;
       ctrlSource.close();
       ctrlRetry++;
       var delay = Math.min(3000 * Math.pow(2, ctrlRetry - 1), 30000);

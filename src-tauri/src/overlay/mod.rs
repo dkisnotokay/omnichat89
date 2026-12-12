@@ -8,6 +8,7 @@
 //!
 //! Стример вставляет `http://localhost:<port>/overlay` в OBS → Browser Source.
 
+mod control;
 use crate::chat::badges::BadgeMap;
 use crate::chat::message::ChatMessage;
 use crate::config::AppSettings;
@@ -41,6 +42,8 @@ const OVERLAY_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style
 #[derive(Deserialize)]
 struct OverlayQuery {
     token: Option<String>,
+    since: Option<u64>,
+    v: Option<u8>,
 }
 
 /// Статус overlay-сервера для frontend (событие `overlay-server-status`).
@@ -75,7 +78,7 @@ pub struct OverlayState {
     /// Broadcast канал для обновлений настроек.
     pub settings_tx: broadcast::Sender<AppSettings>,
     /// Broadcast канал для управляющих команд (clear и т.д.).
-    pub command_tx: broadcast::Sender<String>,
+    pub command_tx: control::Control,
     /// Ссылка на текущие настройки (для GET /overlay/settings).
     pub config_state: Arc<Mutex<AppSettings>>,
     /// Badge map для resolving Twitch badge URLs.
@@ -273,10 +276,9 @@ async fn serve_control_sse(
     if !check_auth(&query, &state.overlay_secret) {
         return (StatusCode::FORBIDDEN, "403 Forbidden").into_response();
     }
-    let rx = state.command_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|result| match result {
-        Ok(cmd) => Some(Ok::<_, Infallible>(Event::default().data(cmd))),
-        Err(_) => None,
+    let stream = state.command_tx.subscribe(query.since).map(move |(id, cmd)| {
+        let data = control::for_client(cmd, query.v);
+        Ok::<_, Infallible>(Event::default().id(id.to_string()).data(data))
     });
 
     Sse::new(stream).keep_alive(
